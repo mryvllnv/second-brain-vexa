@@ -1,0 +1,12 @@
+Metadata-Version: 2.4
+Name: vexa-poc
+Version: 0.2.0
+Summary: Self-hosted Vexa meeting-bot Slack integration -- planning, dispatch, and outcome reporting.
+Requires-Python: >=3.10
+Requires-Dist: requests<3,>=2
+Requires-Dist: python-dotenv<2,>=1
+Requires-Dist: langgraph<0.3,>=0.2
+Requires-Dist: slack-bolt<2,>=1
+Requires-Dist: certifi>=2024
+Provides-Extra: dev
+Requires-Dist: pytest>=7; extra == "dev"

@@ -1,0 +1,11 @@
+config/.env
+config/vexa_watch_state.json
+logs/
+transcripts/*.json
+!transcripts/.gitkeep
+recordings/*
+!recordings/.gitkeep
+__pycache__/
+*.pyc
+.DS_Store
+.venv/

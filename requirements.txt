@@ -1,0 +1,9 @@
+# Preferred install path is `pip install -e .` (uses pyproject.toml, and also registers the
+# vexa-* console scripts under cli/). This file is kept only for tools/CI that expect a plain
+# requirements.txt instead of an editable package install -- the dependency list must stay in
+# sync with the [project.dependencies] table in pyproject.toml.
+langgraph==0.2.*
+requests==2.*
+python-dotenv==1.*
+slack-bolt==1.*
+certifi==2024.*
