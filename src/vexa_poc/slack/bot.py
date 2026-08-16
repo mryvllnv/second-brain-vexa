@@ -165,10 +165,16 @@ class SlackMeetingBot:
             update_card(f"⚠️ Could not stop the bot for \"{title}\" (`{native_id}`): {exc}", "danger")
             return
 
-        # No further outcome/stuck-admission reporting wanted for a meeting stopped on purpose.
-        self.watch_state.remove_watch(meeting_id)
+        # Deliberately KEEP the watch registered -- DELETE /bots just tells the bot to leave, it
+        # doesn't mean Vexa has finished flushing/uploading the recording yet. MeetingWorkflow's
+        # normal outcome poller (using this same card_message_ts, already in the watch) will
+        # replace this interim card with the confirmed Recording saved/failed + transcript result
+        # once that's done -- and report_and_resolve_stuck_stopping_once() covers the case where
+        # Vexa's own status never actually leaves "stopping" on its own.
         who = f" by <@{user_id}>" if user_id else ""
-        update_card(f"🛑 Stopped{who}.", "warning")  # amber, not red -- an intentional stop, not a failure
+        started_at, _ended_at = meeting.recording_timing()
+        attachment = Cards.stop_card(title=title, who=who, started_at=started_at)
+        client.chat_update(**Cards.update_card_status_kwargs(channel, message_ts, attachment))
 
     def _on_stop_bot(self, ack, body: dict, action: dict, client, logger) -> None:
         """`value` is "meeting_id|platform|native_id|title" -- the Stop-bot button attached to the

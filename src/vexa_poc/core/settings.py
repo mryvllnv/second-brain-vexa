@@ -32,6 +32,18 @@ class Settings:
     vexa_api_key: str
     vexa_platform: str = "teams"
     vexa_bot_name: str = "Vexa"
+    # Whether dispatched bots request transcription (see VexaClient.dispatch_bot). Requires the
+    # Vexa deployment to actually have a transcription backend configured (TRANSCRIPTION_SERVICE_URL
+    # / TRANSCRIPTION_SERVICE_TOKEN on the Vexa side, e.g. deploy/transcription) -- otherwise
+    # POST /bots 503s. Default True now that this project fetches + saves transcripts.
+    transcribe_enabled: bool = True
+    # How many minutes of silence (no one talking) Vexa's own bot will tolerate before leaving on
+    # its own (POST /bots' automatic_leave.max_time_left_alone). Confirmed via real testing (not
+    # this project's earlier, wrong theory) that Vexa's own eviction detection and this silence
+    # timeout run independently and both work fine together -- 10 matches Vexa's own deployment-
+    # side default (BOT_ALONE_SILENCE_WINDOW_MS=600000ms, see Configuration docs) so setting it
+    # explicitly here just makes that default visible/tunable per dispatch, it doesn't change it.
+    bot_silence_leave_minutes: float = 10.0
 
     # Local directories
     transcript_dir: Path = Path("./transcripts")
@@ -44,6 +56,9 @@ class Settings:
     meeting_prompt_lead_minutes: int = 5
     meeting_prompt_interval_seconds: int = 60
     stale_meeting_cleanup_hours: float = 24.0
+    # Shared timeout for MeetingWorkflow's two "the bot lifecycle is stuck" safety nets: a bot
+    # stuck pre-active (never admitted) and a bot stuck in "stopping" (Vexa never confirms it
+    # actually left -- e.g. a host removing it directly from the meeting UI instead of Stop-bot).
     stuck_admission_timeout_minutes: float = 3.0
 
     # Optional webhook receiver
@@ -75,11 +90,19 @@ class Settings:
                 )
             return value
 
+        def env_bool(key: str, default: bool) -> bool:
+            value = env(key)
+            if value is None:
+                return default
+            return value.strip().lower() in ("1", "true", "yes", "on")
+
         settings = cls(
             vexa_api_base=required("VEXA_API_BASE").rstrip("/"),
             vexa_api_key=required("VEXA_API_KEY"),
             vexa_platform=env("VEXA_PLATFORM", "teams"),
             vexa_bot_name=env("VEXA_BOT_NAME", "Vexa"),
+            transcribe_enabled=env_bool("TRANSCRIBE_ENABLED", True),
+            bot_silence_leave_minutes=float(env("BOT_SILENCE_LEAVE_MINUTES", "10")),
             transcript_dir=Path(env("TRANSCRIPT_DIR", "./transcripts")),
             recording_dir=Path(env("RECORDING_DIR", "./recordings")),
             slack_bot_token=env("SLACK_BOT_TOKEN"),

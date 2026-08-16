@@ -3,14 +3,18 @@ VexaClient -- the object-oriented REST client for this project's self-hosted Vex
 script and every piece of the Slack workflow goes through this one class instead of shelling out
 to curl or hand-rolling urllib calls -- one place that knows the API's actual shapes/quirks.
 
-Dispatch is ALWAYS the direct POST /bots call (dispatch_bot(), below), with transcribe_enabled=False
-and recording_enabled=True set explicitly -- never POST /meetings + auto_join. That's a deliberate
-scar from this project's own debugging history: Vexa's scheduled-meeting auto-join sweep repeatedly
-resolved those two flags wrong regardless of what this stack's own .env said (observed
-recording_enabled=false / transcribe_enabled=true on a swept meeting despite explicit overrides on
-the plan, and despite TRANSCRIBE_ENABLED=false being set on the stack). Meetings are still *planned*
-ahead of time via plan_meeting()/the planner UI, with auto_join explicitly false, purely so
-list_scheduled_meetings() has a link + time to find -- Vexa's own sweep never actually touches them.
+Dispatch is ALWAYS the direct POST /bots call (dispatch_bot(), below), with recording_enabled=True
+set explicitly -- never POST /meetings + auto_join. That's a deliberate scar from this project's
+own debugging history: Vexa's scheduled-meeting auto-join sweep repeatedly resolved these flags
+wrong regardless of what this stack's own .env said. Meetings are still *planned* ahead of time via
+plan_meeting()/the planner UI, with auto_join explicitly false, purely so list_scheduled_meetings()
+has a link + time to find -- Vexa's own sweep never actually touches them.
+
+transcribe_enabled follows Settings.transcribe_enabled (env TRANSCRIBE_ENABLED, default True) --
+requires a transcription backend actually configured on the Vexa deployment side
+(TRANSCRIPTION_SERVICE_URL/TRANSCRIPTION_SERVICE_TOKEN, e.g. Vexa's separate deploy/transcription
+unit); otherwise POST /bots answers 503. Set TRANSCRIBE_ENABLED=false in config/.env to go back to
+capture-only if no transcription backend is set up.
 """
 
 from __future__ import annotations
@@ -18,7 +22,7 @@ from __future__ import annotations
 import requests
 
 from ..core.exceptions import VexaAPIError
-from ..core.models import BotDispatchResult, Meeting, MeetingOutcome, Recording
+from ..core.models import BotDispatchResult, Meeting, MeetingOutcome, Recording, Transcript
 from ..core.settings import Settings
 
 _LIST_PAGE_LIMIT = 100  # Vexa's own hard cap on GET /meetings' limit param (a 422 above this).
@@ -28,16 +32,32 @@ _TERMINAL_STATUSES = ("completed", "failed")
 class VexaClient:
     """Thin, typed wrapper around one self-hosted Vexa deployment's REST API."""
 
-    def __init__(self, base_url: str, api_key: str, bot_name: str = "Vexa", timeout: float = 15.0):
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        bot_name: str = "Vexa",
+        transcribe_enabled: bool = True,
+        bot_silence_leave_minutes: float = 10.0,
+        timeout: float = 15.0,
+    ):
         self._base_url = base_url.rstrip("/")
         self.bot_name = bot_name
+        self.transcribe_enabled = transcribe_enabled
+        self.bot_silence_leave_minutes = bot_silence_leave_minutes
         self.timeout = timeout
         self._session = requests.Session()
         self._session.headers.update({"X-API-Key": api_key})
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "VexaClient":
-        return cls(base_url=settings.vexa_api_base, api_key=settings.vexa_api_key, bot_name=settings.vexa_bot_name)
+        return cls(
+            base_url=settings.vexa_api_base,
+            api_key=settings.vexa_api_key,
+            bot_name=settings.vexa_bot_name,
+            transcribe_enabled=settings.transcribe_enabled,
+            bot_silence_leave_minutes=settings.bot_silence_leave_minutes,
+        )
 
     def __repr__(self) -> str:  # pragma: no cover -- cosmetic
         return f"VexaClient(base_url={self._base_url!r})"
@@ -121,7 +141,7 @@ class VexaClient:
             "scheduled_at": scheduled_at,
             "auto_join": False,
             "recording_enabled": True,
-            "transcribe_enabled": False,
+            "transcribe_enabled": self.transcribe_enabled,
         }
         if title:
             payload["title"] = title
@@ -139,17 +159,27 @@ class VexaClient:
 
     # -- bots -------------------------------------------------------------------------
 
+    def _automatic_leave_payload(self) -> dict:
+        """automatic_leave.max_time_left_alone, in the same shape plan_meeting() has always used.
+        Included on every real dispatch -- Vexa's own eviction detection and this silence-based
+        auto-leave are independent mechanisms and run fine together (confirmed via real testing).
+        See Settings.bot_silence_leave_minutes."""
+        if not self.bot_silence_leave_minutes or self.bot_silence_leave_minutes <= 0:
+            return {}
+        return {"automatic_leave": {"max_time_left_alone": int(self.bot_silence_leave_minutes * 60 * 1000)}}
+
     def dispatch_bot(self, meeting_url: str) -> BotDispatchResult:
-        """Send the bot into a meeting right now, record-only. `meeting_url` alone is enough --
-        Vexa parses platform/native_meeting_id/passcode from the URL server-side on POST /bots
-        itself; this is the one dispatch shape confirmed reliable throughout this project's
-        testing (a two-step POST /meetings-then-native_meeting_id approach was found to silently
-        drop the passcode)."""
+        """Send the bot into a meeting right now, recording always on and transcription following
+        self.transcribe_enabled. `meeting_url` alone is enough -- Vexa parses
+        platform/native_meeting_id/passcode from the URL server-side on POST /bots itself; this is
+        the one dispatch shape confirmed reliable throughout this project's testing (a two-step
+        POST /meetings-then-native_meeting_id approach was found to silently drop the passcode)."""
         payload = {
             "meeting_url": meeting_url,
             "bot_name": self.bot_name,
-            "transcribe_enabled": False,
+            "transcribe_enabled": self.transcribe_enabled,
             "recording_enabled": True,
+            **self._automatic_leave_payload(),
         }
         return BotDispatchResult.from_api(self._request("POST", "/bots", json=payload).json())
 
@@ -161,15 +191,27 @@ class VexaClient:
             "platform": platform,
             "native_meeting_id": native_meeting_id,
             "bot_name": self.bot_name,
-            "transcribe_enabled": False,
+            "transcribe_enabled": self.transcribe_enabled,
             "recording_enabled": True,
+            **self._automatic_leave_payload(),
         }
         return BotDispatchResult.from_api(self._request("POST", "/bots", json=payload).json())
 
     def stop_bot(self, platform: str, native_meeting_id: str) -> None:
         """DELETE /bots/{platform}/{native_meeting_id} -- force-releases a bot regardless of what
-        state it's stuck in (a lobby wait that will never resolve, a hung join, etc.)."""
-        self._request("DELETE", f"/bots/{platform}/{native_meeting_id}")
+        state it's stuck in (a lobby wait that will never resolve, a hung join, etc.).
+
+        Idempotent by design: a 404 here means Vexa has already released this bot on its own
+        (e.g. its automatic_leave silence timeout already fired, or an earlier stop_bot() call --
+        a manual click plus the poller's stuck-stopping nudge can easily race each other -- already
+        succeeded). That's exactly the end state this call is trying to reach, not a failure, so
+        it's swallowed here rather than raised. Every other error status still raises normally."""
+        try:
+            self._request("DELETE", f"/bots/{platform}/{native_meeting_id}")
+        except VexaAPIError as exc:
+            if exc.status_code == 404:
+                return
+            raise
 
     # -- recordings ---------------------------------------------------------------------
 
@@ -219,12 +261,26 @@ class VexaClient:
             return MeetingOutcome(
                 terminal=True,
                 success=True,
+                reason=meeting.completion_reason,
                 recording_id=completed[0].id,
                 started_at=started_at,
                 ended_at=ended_at,
             )
         reason = f"meeting completed ({meeting.completion_reason}) but no completed recording found"
         return MeetingOutcome(terminal=True, success=False, reason=reason, started_at=started_at, ended_at=ended_at)
+
+    # -- transcripts ----------------------------------------------------------------------
+
+    def get_transcript(self, platform: str, native_meeting_id: str) -> Transcript:
+        """GET /transcripts/{platform}/{native_meeting_id} -- the meeting's diarized transcript
+        (speaker-attributed, word-level timestamps). Keyed by platform+native id, not Vexa's
+        internal record id -- unlike /recordings, there's no numeric-id route for this. Segments
+        stream in live while a meeting runs; this project only calls this once a meeting is
+        already terminal (see MeetingWorkflow's outcome graph), so it always gets the final,
+        fully-confirmed set. A 200 with an empty `segments` list is possible (STT never actually
+        produced anything for this bot) -- callers must check for that themselves, it is not
+        raised as an error here."""
+        return Transcript.from_api(self._get_json(f"/transcripts/{platform}/{native_meeting_id}"))
 
     # -- webhooks (optional instant-outcome receiver) --------------------------------------
 

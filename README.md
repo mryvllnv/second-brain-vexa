@@ -1,11 +1,14 @@
 # Vexa Teams Transcript POC
 
-Self-hosted Vexa **meeting bot** for Microsoft Teams — no Vexa agent, no Vexa built-in STT.
+Self-hosted Vexa **meeting bot** for Microsoft Teams — no Vexa agent, using Vexa's own self-hosted
+STT (not a vendor key).
 
-- Joins a Teams call on request, records audio only, saves the recording locally.
-- A Slack bot is the front end: asks before sending Vexa, reports back once the recording is
-  confirmed, lets you stop/retry without leaving Slack.
-- A local web UI (`vexa-planner-ui`) covers planning meetings and browsing the queue/recordings.
+- Joins a Teams call on request, records audio, and (if a transcription backend is configured on
+  the Vexa side) transcribes it — both saved locally.
+- A Slack bot is the front end: asks before sending Vexa, reports back once the recording (and
+  transcript, if available) is confirmed, lets you stop/retry without leaving Slack.
+- A local web UI (`vexa-planner-ui`) covers planning meetings and browsing the queue plus
+  recording/transcript downloads.
 
 Installable Python package (`vexa_poc`, `src`-layout), OOP core (`Settings`, `VexaClient`,
 `WatchStateStore`, `MeetingWorkflow`, `SlackMeetingBot`, ...), `vexa-*` console-script CLI tools.
@@ -16,8 +19,8 @@ This is step 1 of a larger, mostly-unbuilt pipeline. See [Current scope](#curren
 ## Current scope
 
 ```
-Teams meeting → Vexa bot joins/records (audio only, no built-in STT)
-              → recording downloaded and confirmed via GET /recordings
+Teams meeting → Vexa bot joins, records, and transcribes (self-hosted STT, e.g. deploy/transcription)
+              → recording + transcript downloaded and confirmed via GET /recordings + GET /transcripts
               → Slack notified in one continuously-updated message
 ```
 
@@ -25,17 +28,27 @@ Teams meeting → Vexa bot joins/records (audio only, no built-in STT)
 
 - Plan a meeting ahead of time (`vexa-plan-meeting` / `vexa-planner-ui`)
 - Slack bot asks for confirmation before start, dispatches on "Yes" (or `@Bot send vexa <id>`)
-- Tracks the bot while it runs, with a Stop-bot button
-- Reports success/failure with real start/end/duration once it's over
+- Tracks the bot while it runs, with a Stop-bot button (idempotent — safe to click even if Vexa
+  already released the bot on its own)
+- Reports success/failure with real start/end/duration once it's over, plus transcript status, in
+  one continuously-updated Slack message
+- Retriggering is allowed for any meeting that isn't currently live (`failed` or `completed` both
+  retriggerable) — a meeting can only be proven "really over" by trying to rejoin it
 - Downloads the audio to `./recordings/`, automatically (`vexa-watch-recordings`) or by hand
   (`vexa-get-recording`)
+- Downloads the transcript to `./transcripts/`, automatically once a Slack-dispatched meeting's
+  outcome is confirmed, or by hand (`vexa-get-transcript`) — requires `TRANSCRIBE_ENABLED=true`
+  (default) and a transcription backend configured on the Vexa side
+- Local planner UI (`vexa-planner-ui`) also shows a live queue/recordings table (with a
+  transcription on/off indicator per meeting) and a one-click "Clean up everything" reset for
+  local testing (cancels planned meetings, wipes local recording/transcript files, clears
+  finished meetings from the tables, prunes dead watch-state entries)
 
 Nothing is pushed anywhere beyond your own disk.
 
 **Not built** (see `docs/architecture.md` for the full planned pipeline):
 
-- Pushing recordings to Onyx or any downstream system
-- The external transcription/diarization service planned instead of Vexa's paid STT
+- Pushing recordings/transcripts to Onyx or any downstream system
 - Action-item extraction, approval gate, ClickUp write-back
 - Vexa's built-in agent / workspace chat (deliberately unused)
 - Calendar auto-join (deliberately unused — see below)
@@ -48,8 +61,9 @@ wrong, regardless of the plan or the deployment's own `.env`. So:
 - Meetings are still *planned* ahead of time (`auto_join=false` always) — just to give the Slack
   workflow a link + time to find.
 - Actual dispatch only ever happens one way: a direct `POST /bots` call with
-  `transcribe_enabled=false` / `recording_enabled=true` set explicitly (`VexaClient.dispatch_bot`,
-  same as `vexa-send-bot`). The one path proven reliable in testing.
+  `recording_enabled=true` and `transcribe_enabled` following `TRANSCRIBE_ENABLED` (default
+  `true`) set explicitly (`VexaClient.dispatch_bot`, same as `vexa-send-bot`). The one path proven
+  reliable in testing.
 
 ## How it behaves
 
@@ -62,28 +76,36 @@ Full spec: `docs/use-cases.md`. Condensed:
   carries the current status (awaiting decision / sending / stopped / outcome) and the relevant
   action button (Stop while running, Retry on failure).
 
-Six behaviors, covered end-to-end:
+Behaviors, covered end-to-end:
 
 1. **Happy path** — plan → Slack prompt → dispatch on "Yes" → recording confirmed in-place.
-2. **Retrigger a meeting already in progress/finished** — blocked with a clear reason (mirrors
-   Vexa's 409).
-3. **Retrigger a failed meeting** — explicitly allowed.
-4. **Meeting no longer exists in Teams** — a bot stuck pre-active for over
-   `STUCK_ADMISSION_TIMEOUT_MINUTES` (default 3) is force-stopped and reported, with a Retry
-   button.
-5. **Stop a running bot** — re-checks live status first, so a stale click reports "nothing to
-   stop" instead of erroring.
-6. **Retry a failed dispatch** — every failure/decline message carries a Retry button.
+2. **Retrigger a meeting currently live** (dispatched, joining, in the lobby, active, or leaving) —
+   blocked with a clear reason (mirrors Vexa's 409).
+3. **Retrigger a failed or already-completed meeting** — explicitly allowed. A `completed` status
+   only means Vexa's own bot session for that record ended; it isn't proof the real meeting is
+   over, and the only way to find out is to try rejoining.
+4. **Bot never gets admitted** (meeting no longer exists in Teams, or the lobby request is
+   ignored) — a bot stuck pre-active for over `STUCK_ADMISSION_TIMEOUT_MINUTES` (default 3) is
+   force-stopped and reported, with a Retry button.
+5. **Bot stuck leaving** — if Vexa's own status never advances out of `stopping` on its own, this
+   project re-issues the stop once as a nudge, then reports and gives up if it's still stuck a
+   tick later.
+6. **Stop a running bot** — re-checks live status first, so a stale click reports "nothing to
+   stop" instead of erroring; the watch stays registered afterward so the real recording/transcript
+   result still lands once Vexa confirms it, replacing the interim "stopped" card in place.
+7. **Retry a failed dispatch** — every failure/decline message carries a Retry button.
 
 Safety nets: abandoned planned meetings auto-cancel after `STALE_MEETING_CLEANUP_HOURS` (default
-24h); the shared watch-state file is `fcntl.flock`-protected; the planner UI has a live filter box
-and a freshness indicator.
+24h); a bot's own silence-based auto-leave is tunable via `BOT_SILENCE_LEAVE_MINUTES` (matches
+Vexa's own deployment default, 10 min, unless overridden); the shared watch-state file is
+`fcntl.flock`-protected; the planner UI has a live filter box and a freshness indicator.
 
 ## Prerequisites
 
 - Linux host, or a Mac with Docker Desktop, `git`, `make`, Docker engine ≥ v26
 - A Teams meeting join URL to test with
-- No Vexa STT token needed — transcription is disabled by design
+- No vendor STT key needed — transcription uses Vexa's own self-hosted service
+  (`deploy/transcription`, faster-whisper); set `TRANSCRIBE_ENABLED=false` to skip it entirely
 - A Slack app (Socket Mode) — see Setup step 3
 
 ## Setup
@@ -97,8 +119,10 @@ cd vexa && make all
 ```
 
 Prints an API key and URLs — API gateway `http://localhost:18056`, terminal UI
-`http://localhost:13000`. A "transcription not configured" warning is expected (this project runs
-record-only).
+`http://localhost:13000`. For transcription, also stand up Vexa's separate `deploy/transcription`
+unit and point `TRANSCRIPTION_SERVICE_URL`/`TOKEN` at it in the Vexa stack's own `.env` (see Vexa's
+docs) — without it, `POST /bots` will 503 unless `TRANSCRIBE_ENABLED=false` in this project's
+`config/.env`.
 
 **2. Install this project:**
 
@@ -180,10 +204,11 @@ crontab (every 5 min):
 ### Manual mode (one-off testing, no planning/Slack)
 
 ```bash
-vexa-send-bot "<full-teams-join-url>"      # dispatch right now, record-only
+vexa-send-bot "<full-teams-join-url>"      # dispatch right now (records + transcribes by default)
 vexa-stop-bot "<native_meeting_id>"        # stop it
 vexa-list-recordings                       # find the finished recording
 vexa-get-recording "<recording_id>"        # download it to ./recordings/
+vexa-get-transcript "<native_meeting_id>"  # download the transcript to ./transcripts/
 ```
 
 ## Repo layout
@@ -199,6 +224,7 @@ src/vexa_poc/
   vexa/                  Vexa REST API integration
     api_client.py           VexaClient
     recordings.py            RecordingDownloader
+    transcripts.py           TranscriptDownloader
   slack/                 Slack-facing pieces
     cards.py                 MeetingCardFormatter — builds the evolving message/card
     bot.py                    SlackMeetingBot — button + @mention handlers
@@ -208,11 +234,13 @@ src/vexa_poc/
     webhook_server.py       WebhookServer — optional instant-outcome receiver
     planner_ui.py            PlannerUIServer — local planning/queue UI
   cli/                   console-script entry points (send-bot, stop-bot, list-recordings,
-                          get-recording, plan-meeting, watch-recordings, services)
+                          get-recording, get-transcript, plan-meeting, watch-recordings, services)
 deploy/launchd/         macOS launchd service definitions
 docs/
   architecture.md         planned end-to-end pipeline, decisions, open questions
   use-cases.md             full behavioral spec of the Slack workflow
+  known-issues.md          bugs found so far — resolved here, and open on Vexa's own side
+  test-cases.md            manual test case checklist
 config/.env.example     every environment variable, documented inline
 recordings/, transcripts/, logs/   generated at runtime, git-ignored
 ```
@@ -221,7 +249,8 @@ recordings/, transcripts/, logs/   generated at runtime, git-ignored
 
 - Platform is `teams`, not `google_meet` — confirm the `native_meeting_id` format in Vexa's docs
   (https://docs.vexa.ai/api/meetings), since the quickstart example there uses Google Meet.
-- Never uses Vexa's built-in agent/chat or built-in transcription — see `docs/architecture.md`.
+- Never uses Vexa's built-in agent/workspace chat — see `docs/architecture.md`. Transcription IS
+  used (Vexa's own self-hosted STT), just not any vendor-hosted STT.
 
 ## Reference
 
@@ -230,3 +259,5 @@ recordings/, transcripts/, logs/   generated at runtime, git-ignored
 - Vexa self-host deployment: https://docs.vexa.ai/deployment
 - `docs/architecture.md` — planned pipeline beyond this repo's current scope
 - `docs/use-cases.md` — full behavioral spec of the Slack workflow
+- `docs/known-issues.md` — bugs found so far, resolved and open
+- `docs/test-cases.md` — manual test case checklist

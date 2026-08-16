@@ -74,6 +74,15 @@ class Meeting:
         prefix = f"{label} meeting" if label else "Meeting"
         return f"{prefix} `{self.native_meeting_id}`"
 
+    def time_entered_status(self, status: str) -> str | None:
+        """Timestamp of the most recent transition INTO `status`, or None if it never happened.
+        Used to time how long a meeting has been stuck in a given non-terminal status (e.g.
+        "stopping") independent of when it was originally dispatched."""
+        for t in reversed(self.status_transitions):
+            if t.get("to") == status:
+                return t.get("timestamp")
+        return None
+
     def recording_timing(self) -> tuple[str | None, str | None]:
         """Best-effort (started_at, ended_at) for a terminal meeting, sourced from
         data.status_transition -- Vexa doesn't document a dedicated "recording started/ended"
@@ -145,3 +154,59 @@ class MeetingOutcome:
     recording_id: str | None = None
     started_at: str | None = None
     ended_at: str | None = None
+
+
+@dataclass
+class TranscriptSegment:
+    """One entry from GET /transcripts/{platform}/{native_meeting_id} -- a diarized, word-timed
+    slice of the meeting. `completed=False` marks a live draft still being revised; this project
+    only ever fetches after a meeting is terminal, so every segment it sees is confirmed."""
+
+    text: str
+    speaker: str | None = None
+    start: float | None = None
+    end: float | None = None
+    language: str | None = None
+    completed: bool | None = None
+    confidence: float | None = None
+    raw: dict = field(default_factory=dict, repr=False, compare=False)
+
+    @classmethod
+    def from_api(cls, payload: dict) -> "TranscriptSegment":
+        return cls(
+            text=payload.get("text") or "",
+            speaker=payload.get("speaker"),
+            start=payload.get("start"),
+            end=payload.get("end"),
+            language=payload.get("language"),
+            completed=payload.get("completed"),
+            confidence=payload.get("confidence"),
+            raw=payload,
+        )
+
+
+@dataclass
+class Transcript:
+    """GET /transcripts/{platform}/{native_meeting_id} response -- a meeting's full diarized
+    transcript. `raw` keeps the original response so TranscriptDownloader can persist full
+    fidelity (word-level timestamps, confidence, etc.) alongside the flattened .txt it also
+    writes."""
+
+    segments: list[TranscriptSegment] = field(default_factory=list)
+    raw: dict = field(default_factory=dict, repr=False, compare=False)
+
+    @classmethod
+    def from_api(cls, payload: dict) -> "Transcript":
+        rows = payload.get("segments") or []
+        return cls(segments=[TranscriptSegment.from_api(row) for row in rows], raw=payload)
+
+    def word_count(self) -> int:
+        return sum(len(s.text.split()) for s in self.segments)
+
+    def speakers(self) -> list[str]:
+        """Unique speaker names, in first-appearance order."""
+        seen: list[str] = []
+        for s in self.segments:
+            if s.speaker and s.speaker not in seen:
+                seen.append(s.speaker)
+        return seen

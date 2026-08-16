@@ -46,9 +46,11 @@ from langgraph.graph import END, StateGraph
 from slack_sdk import WebClient
 
 from ..vexa.api_client import VexaClient
+from ..core.exceptions import VexaAPIError
 from ..core.models import Meeting
 from ..core.settings import Settings
 from ..slack.cards import MeetingCardFormatter as Cards
+from ..vexa.transcripts import TranscriptDownloader
 from ..core.watch_state import WatchStateStore
 
 # How far past a meeting's scheduled start we'll still prompt for it -- without this, a
@@ -63,10 +65,15 @@ GRACE_MINUTES = 10
 # handled by the normal outcome-check path).
 PRE_ACTIVE_STATUSES = {"requested", "joining", "awaiting_admission", "needs_help"}
 
-# Meeting statuses where sending another bot doesn't make sense -- either one's already on the
-# way/in the meeting, or the meeting genuinely already succeeded. "failed" is deliberately NOT in
-# this set: a failed meeting never actually recorded anything, so it should behave like
-# "scheduled"/"idle" (retriggerable), not like "completed".
+# Meeting statuses where sending another bot doesn't make sense -- only while a bot is actually
+# on the way/in the meeting right now. Both "failed" and "completed" are deliberately NOT in this
+# set and ARE retriggerable: Vexa's "completed" only means this bot's own session ended (it could
+# have been kicked, hit silence auto-leave, etc.) -- it is NOT proof the real meeting is over on
+# the host's side, and this project has no way to know that except by trying to get back in. A
+# retrigger against a meeting that's genuinely over will itself end up stuck in
+# PRE_ACTIVE_STATUSES (never admitted) and get caught + reported by
+# report_and_stop_stuck_admissions_once() -- that failure, not this status check, is what should
+# tell the requester the meeting has actually ended.
 ALREADY_HANDLED_STATUSES = {
     "requested": "the bot is already on its way",
     "joining": "the bot is already joining",
@@ -74,7 +81,6 @@ ALREADY_HANDLED_STATUSES = {
     "needs_help": "the bot is stuck and needs manual attention -- check it before retriggering",
     "active": "the bot is already in the meeting, recording",
     "stopping": "the bot is already leaving the meeting",
-    "completed": "this meeting already finished",
 }
 
 
@@ -108,8 +114,12 @@ class OutcomeState(TypedDict):
     channel: str
     thread_ts: str | None
     native_id: str | None
+    platform: str | None
     card_message_ts: str | None
     outcome: object
+    transcript_saved: bool
+    transcript_segments: int | None
+    transcript_error: str | None
 
 
 class MeetingWorkflow:
@@ -122,6 +132,7 @@ class MeetingWorkflow:
         self.client = client
         self.watch_state = watch_state
         self.slack = slack_client
+        self.transcripts = TranscriptDownloader(client, settings.transcript_dir)
         self._prompt_graph = self._build_prompt_graph()
         self._dispatch_graph = self._build_dispatch_graph()
         self._outcome_graph = self._build_outcome_graph()
@@ -313,11 +324,46 @@ class MeetingWorkflow:
     def _check_outcome_node(self, state: OutcomeState) -> OutcomeState:
         return {**state, "outcome": self.client.check_outcome(state["meeting_id"])}
 
+    def _fetch_transcript_node(self, state: OutcomeState) -> OutcomeState:
+        """Best-effort: only attempted once the recording itself is confirmed saved, and never
+        allowed to fail the outcome report -- a missing/broken transcript is noted on the card,
+        not a reason to withhold the "recording saved" message the user is actually waiting on."""
+        outcome = state["outcome"]
+        if not (outcome.terminal and outcome.success):
+            return {**state, "transcript_saved": False, "transcript_segments": None, "transcript_error": None}
+
+        platform, native_id = state.get("platform"), state.get("native_id")
+        if not platform or not native_id:
+            return {
+                **state,
+                "transcript_saved": False,
+                "transcript_segments": None,
+                "transcript_error": "no platform/native id on this watch -- can't look up a transcript",
+            }
+
+        try:
+            transcript, _path = self.transcripts.download(platform, native_id)
+        except VexaAPIError as exc:
+            print(f"[meeting_workflow] transcript fetch failed for {state['meeting_id']} ({platform}/{native_id}): {exc}")
+            return {**state, "transcript_saved": False, "transcript_segments": None, "transcript_error": str(exc)}
+        except Exception as exc:  # noqa: BLE001 -- one bad transcript must not break outcome reporting
+            print(f"[meeting_workflow] unexpected error fetching transcript for {state['meeting_id']}: {exc!r}")
+            return {**state, "transcript_saved": False, "transcript_segments": None, "transcript_error": str(exc)}
+
+        return {**state, "transcript_saved": True, "transcript_segments": len(transcript.segments), "transcript_error": None}
+
     def _report_outcome_node(self, state: OutcomeState) -> OutcomeState:
         outcome = state["outcome"]
         if not outcome.terminal:
             return state
-        attachment = Cards.outcome_card(title=state["title"], native_id=state.get("native_id"), outcome=outcome)
+        attachment = Cards.outcome_card(
+            title=state["title"],
+            native_id=state.get("native_id"),
+            outcome=outcome,
+            transcript_saved=state.get("transcript_saved", False),
+            transcript_segments=state.get("transcript_segments"),
+            transcript_error=state.get("transcript_error"),
+        )
         print(f"[meeting_workflow] reporting outcome for meeting {state['meeting_id']}: success={outcome.success}")
 
         card_message_ts = state.get("card_message_ts")
@@ -345,10 +391,12 @@ class MeetingWorkflow:
     def _build_outcome_graph(self):
         graph = StateGraph(OutcomeState)
         graph.add_node("check_outcome", self._check_outcome_node)
+        graph.add_node("fetch_transcript", self._fetch_transcript_node)
         graph.add_node("report_outcome", self._report_outcome_node)
         graph.add_node("clear_watch", self._clear_watch_node)
         graph.set_entry_point("check_outcome")
-        graph.add_edge("check_outcome", "report_outcome")
+        graph.add_edge("check_outcome", "fetch_transcript")
+        graph.add_edge("fetch_transcript", "report_outcome")
         graph.add_edge("report_outcome", "clear_watch")
         graph.add_edge("clear_watch", END)
         return graph.compile()
@@ -361,8 +409,12 @@ class MeetingWorkflow:
                 "channel": watch["channel"],
                 "thread_ts": watch.get("thread_ts"),
                 "native_id": watch.get("native_id"),
+                "platform": watch.get("platform"),
                 "card_message_ts": watch.get("card_message_ts"),
                 "outcome": None,
+                "transcript_saved": False,
+                "transcript_segments": None,
+                "transcript_error": None,
             }
         )
 
@@ -466,6 +518,63 @@ class MeetingWorkflow:
                 self.slack.chat_postMessage(**kwargs)
             self.watch_state.remove_watch(meeting_id)
 
+    def report_and_resolve_stuck_stopping_once(self) -> None:
+        """Safety net for a bot stuck in Vexa's "stopping" status that never reaches
+        "completed"/"failed" on its own -- observed live when a host removes the bot directly
+        from the Teams meeting UI instead of using the Stop-bot button: Vexa's own status can sit
+        at "stopping" indefinitely until a SECOND DELETE /bots call is issued. This automates that
+        second call: after stuck_admission_timeout_minutes stuck in "stopping", re-issues
+        stop_bot() once as a nudge; if it's still stuck one poller tick later, gives up and
+        reports it instead of leaving the watch (and the planner UI's "Bot is leaving the
+        meeting" label) stuck silently forever."""
+        for meeting_id, watch in self.watch_state.list_watches().items():
+            try:
+                meeting = self.client.get_meeting(meeting_id)
+            except Exception as exc:  # noqa: BLE001 -- one bad lookup must not drop the watch
+                print(f"[meeting_workflow] could not check {meeting_id} for stuck stopping: {exc!r}")
+                continue
+            if meeting.status != "stopping":
+                continue
+
+            entered_stopping_at = meeting.time_entered_status("stopping")
+            if not entered_stopping_at:
+                continue
+            try:
+                elapsed = self._minutes_since(entered_stopping_at)
+            except ValueError:
+                continue
+            if elapsed < self.settings.stuck_admission_timeout_minutes:
+                continue
+
+            if not watch.get("stopping_nudge_sent"):
+                if meeting.platform and meeting.native_meeting_id:
+                    try:
+                        self.client.stop_bot(meeting.platform, meeting.native_meeting_id)
+                        print(f"[meeting_workflow] {meeting_id} stuck in 'stopping' for {elapsed:.0f}m -- re-issued stop_bot as a nudge")
+                    except Exception as exc:  # noqa: BLE001 -- best-effort nudge
+                        print(f"[meeting_workflow] nudge stop_bot failed for {meeting_id}: {exc!r}")
+                else:
+                    print(f"[meeting_workflow] {meeting_id} has no platform/native_meeting_id, can't nudge stop_bot")
+                self.watch_state.mark_stopping_nudge_sent(meeting_id)
+                continue  # give the nudge one more poller tick to take effect before giving up
+
+            title = watch.get("title") or meeting.display_title()
+            native_id = meeting.native_meeting_id
+            print(f"[meeting_workflow] {meeting_id} ({title!r}) still stuck in 'stopping' after a nudge, giving up after {elapsed:.0f}m")
+            attachment = Cards.stuck_stopping_card(title=title, native_id=native_id, elapsed_minutes=elapsed)
+
+            card_message_ts = watch.get("card_message_ts")
+            if card_message_ts:
+                self.slack.chat_update(**Cards.update_card_status_kwargs(watch["channel"], card_message_ts, attachment))
+            else:
+                id_display = Cards.id_display(native_id, meeting_id)
+                detail = Cards.detail_text(title, id_display)
+                kwargs = Cards.new_card_kwargs(watch["channel"], detail, attachment)
+                if watch.get("thread_ts"):
+                    kwargs["thread_ts"] = watch["thread_ts"]
+                self.slack.chat_postMessage(**kwargs)
+            self.watch_state.remove_watch(meeting_id)
+
     def cleanup_stale_meetings_once(self) -> None:
         """Cancel any "scheduled" meeting whose start passed more than stale_meeting_cleanup_hours
         ago -- these are never going to get prompted and would otherwise sit in Vexa's meetings
@@ -503,6 +612,7 @@ class MeetingWorkflow:
                 self.prompt_upcoming_meetings_once()
                 self.report_outcomes_once()
                 self.report_and_stop_stuck_admissions_once()
+                self.report_and_resolve_stuck_stopping_once()
                 self.cleanup_stale_meetings_once()
             except Exception as exc:  # noqa: BLE001 -- one bad tick must not kill the loop
                 print(f"[meeting_workflow] tick FAILED (will retry next interval): {exc!r}")

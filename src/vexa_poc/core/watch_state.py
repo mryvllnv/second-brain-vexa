@@ -28,7 +28,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-_DEFAULT_STATE = {"prompted": {}, "watching": {}}
+_DEFAULT_STATE = {"prompted": {}, "watching": {}, "cleared_meetings": []}
 
 
 class WatchStateStore:
@@ -45,6 +45,7 @@ class WatchStateStore:
             state["prompted"] = {mid: {} for mid in state["prompted"]}
         state.setdefault("prompted", {})
         state.setdefault("watching", {})
+        state.setdefault("cleared_meetings", [])
         return state
 
     def _load(self) -> dict:
@@ -108,6 +109,14 @@ class WatchStateStore:
         entry = self._load()["prompted"].get(str(meeting_id))
         return bool(entry and entry.get("declined"))
 
+    def remove_prompted(self, meeting_id) -> None:
+        """Drop a meeting's prompted-marker entirely -- used by the planner UI's cleanup button to
+        reset the queue view for meetings that got cancelled/deleted, not part of the normal
+        prompt/dispatch/outcome flow (which never removes "prompted", by design, to avoid
+        re-prompting)."""
+        with self._locked_state() as state:
+            state["prompted"].pop(str(meeting_id), None)
+
     # -- watching -----------------------------------------------------------------------
 
     def add_watch(
@@ -148,3 +157,31 @@ class WatchStateStore:
     def remove_watch(self, meeting_id) -> None:
         with self._locked_state() as state:
             state["watching"].pop(str(meeting_id), None)
+
+    # -- cleared meetings -----------------------------------------------------------------
+    #
+    # Vexa's own API has no "delete a completed/failed meeting or recording" endpoint (only
+    # still-scheduled ones are deletable -- see VexaClient.delete_meeting's docstring), so the
+    # planner UI's own "Clean up everything" button has no way to make a terminal meeting actually
+    # vanish from GET /meetings or GET /recordings. This is the workaround: a locally-remembered
+    # set of meeting ids the person explicitly asked to clear, which the planner UI's own rendering
+    # filters out client-side -- Vexa still has the record, but this UI stops showing it.
+
+    def mark_meetings_cleared(self, meeting_ids) -> None:
+        with self._locked_state() as state:
+            existing = set(state["cleared_meetings"])
+            existing.update(str(mid) for mid in meeting_ids if mid is not None)
+            state["cleared_meetings"] = sorted(existing)
+
+    def cleared_meeting_ids(self) -> set[str]:
+        return set(self._load()["cleared_meetings"])
+
+    def mark_stopping_nudge_sent(self, meeting_id) -> None:
+        """Records that report_and_resolve_stuck_stopping_once() already re-issued stop_bot()
+        once for this watch -- so a bot genuinely stuck in Vexa's "stopping" status only gets
+        nudged once before the poller gives up and reports it, instead of hammering DELETE /bots
+        every tick forever."""
+        with self._locked_state() as state:
+            key = str(meeting_id)
+            if key in state["watching"]:
+                state["watching"][key]["stopping_nudge_sent"] = True

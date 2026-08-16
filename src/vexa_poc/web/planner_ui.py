@@ -33,6 +33,7 @@ from ..core.exceptions import VexaAPIError
 from ..core.models import Meeting, Recording
 from ..vexa.recordings import RecordingDownloader
 from ..core.settings import Settings
+from ..vexa.transcripts import TranscriptDownloader
 from ..core.watch_state import WatchStateStore
 
 PAGE_TEMPLATE = """<!doctype html>
@@ -70,6 +71,7 @@ PAGE_TEMPLATE = """<!doctype html>
   .stop-btn:hover {{ background: #ffe9a3; }}
   .panel-header {{ display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }}
   .panel-header h1 {{ margin: 32px 0 0 0; }}
+  .cleanup-form {{ margin-left: auto; margin-top: 0; }}
   .freshness {{ font-size: 12px; color: #888; }}
   .freshness.freshness-err {{ color: #a33; }}
   #filter-input {{ margin-top: 8px; }}
@@ -98,7 +100,13 @@ the Slack workflow decides when to actually send the bot.</p>
 {message}
 <label for="filter-input">Filter (title or native id)</label>
 <input type="text" id="filter-input" placeholder="Type to filter the queue and recordings below...">
-<div class="panel-header"><h1>Meeting queue &amp; logs</h1><span id="queue-freshness" class="freshness"></span></div>
+<div class="panel-header">
+  <h1>Meeting queue &amp; logs</h1><span id="queue-freshness" class="freshness"></span>
+  <form method="POST" action="/cleanup" class="cleanup-form"
+    onsubmit="return confirm('Cancel every planned meeting still in the queue, delete ALL local recording and transcript files, and prune dead watch-state entries? This cannot be undone.');">
+    <button type="submit" class="delete-btn">Clean up everything</button>
+  </form>
+</div>
 <p class="hint">Auto-refreshes every 10s (the form above is left alone). Click a meeting to see its join/leave activity log.</p>
 <div id="queue-panel">{queue}</div>
 <div class="panel-header"><h1>Recent recordings</h1><span id="recordings-freshness" class="freshness"></span></div>
@@ -202,17 +210,31 @@ def _format_transition(t: dict) -> str:
 
 
 class PlannerUIServer:
-    def __init__(self, settings: Settings, client: VexaClient, watch_state: WatchStateStore, downloader: RecordingDownloader):
+    def __init__(
+        self,
+        settings: Settings,
+        client: VexaClient,
+        watch_state: WatchStateStore,
+        downloader: RecordingDownloader,
+        transcript_downloader: TranscriptDownloader,
+    ):
         self.settings = settings
         self.client = client
         self.watch_state = watch_state
         self.downloader = downloader
+        self.transcript_downloader = transcript_downloader
 
     @classmethod
     def from_settings(cls, settings: Settings | None = None) -> "PlannerUIServer":
         settings = settings or Settings.load()
         client = VexaClient.from_settings(settings)
-        return cls(settings, client, WatchStateStore(settings.watch_state_path), RecordingDownloader(client, settings.recording_dir))
+        return cls(
+            settings,
+            client,
+            WatchStateStore(settings.watch_state_path),
+            RecordingDownloader(client, settings.recording_dir),
+            TranscriptDownloader(client, settings.transcript_dir),
+        )
 
     # -- rendering ------------------------------------------------------------------------
 
@@ -222,7 +244,8 @@ class PlannerUIServer:
         except VexaAPIError as exc:
             return f'<p class="hint">Could not load meetings: {html.escape(str(exc))}</p>'
 
-        rows = [m for m in meetings if m.status in QUEUE_STATUSES_TO_SHOW]
+        cleared = self.watch_state.cleared_meeting_ids()
+        rows = [m for m in meetings if m.status in QUEUE_STATUSES_TO_SHOW and str(m.id) not in cleared]
         if not rows:
             return '<p class="hint">(no meetings yet — plan one above)</p>'
         rows.sort(key=lambda m: m.updated_at or "", reverse=True)
@@ -263,6 +286,16 @@ class PlannerUIServer:
         meta_bits = [f"native id: {meeting.native_meeting_id}"] if meeting.native_meeting_id else []
         if meeting.scheduled_at:
             meta_bits.append(f"scheduled {meeting.scheduled_at} UTC")
+        # transcribe_enabled lives under "data" on both the list row and the detail fetch --
+        # prefer the detail fetch (GET /meetings/{id} always returns the full data block; the list
+        # endpoint's row is documented as sometimes slimmer) but fall back to the list row so this
+        # still shows up even if the detail fetch failed for this meeting.
+        detail_data = (detail.raw.get("data") or {}) if detail else {}
+        transcribe_enabled = detail_data.get("transcribe_enabled")
+        if transcribe_enabled is None:
+            transcribe_enabled = row_data.get("transcribe_enabled")
+        if transcribe_enabled is not None:
+            meta_bits.append(f"transcription: {'on' if transcribe_enabled else 'off'}")
         meta = " · ".join(meta_bits)
 
         slack_badge = self._slack_badge(meeting, watch_state)
@@ -329,15 +362,16 @@ class PlannerUIServer:
             "</form>"
         ).format(platform=html.escape(meeting.platform), native_id=html.escape(meeting.native_meeting_id))
 
-    def _native_id_map(self) -> dict[str, str]:
-        """internal meeting record id (str) -> native_meeting_id -- /recordings only exposes the
-        internal id, and the two never match, so the recordings table has to join against
-        /meetings to show/key on the native id a human actually recognizes."""
+    def _meeting_ref_map(self) -> dict[str, tuple[str, str | None]]:
+        """internal meeting record id (str) -> (native_meeting_id, platform) -- /recordings only
+        exposes the internal id, so the recordings/transcripts table has to join against /meetings
+        both to show a human-recognizable id AND, for transcripts, to get the platform
+        GET /transcripts/{platform}/{native_id} needs (transcripts have no numeric-id route)."""
         try:
             meetings = self.client.list_meetings()
         except VexaAPIError:
             return {}
-        return {m.id: m.native_meeting_id for m in meetings if m.id and m.native_meeting_id}
+        return {m.id: (m.native_meeting_id, m.platform) for m in meetings if m.id and m.native_meeting_id}
 
     @staticmethod
     def _pick_recording_for_meeting(meeting_id: str, rows: list[Recording]) -> Recording | None:
@@ -355,8 +389,9 @@ class PlannerUIServer:
         if not rows:
             return '<p class="hint">(none yet)</p>'
 
-        native_by_internal = self._native_id_map()
-        meeting_ids = {r.meeting_id for r in rows if r.meeting_id is not None}
+        meeting_refs = self._meeting_ref_map()
+        cleared = self.watch_state.cleared_meeting_ids()
+        meeting_ids = {r.meeting_id for r in rows if r.meeting_id is not None and str(r.meeting_id) not in cleared}
 
         def sort_key(m):
             try:
@@ -366,30 +401,154 @@ class PlannerUIServer:
 
         meeting_ids = sorted(meeting_ids, key=sort_key, reverse=True)[:20]
 
-        parts = ["<table><tr><th>Meeting ID</th><th>Status</th><th></th></tr>"]
+        parts = ["<table><tr><th>Meeting ID</th><th>Status</th><th>Recording</th><th>Transcript</th></tr>"]
         for meeting_id in meeting_ids:
             rec = self._pick_recording_for_meeting(meeting_id, rows)
             status = rec.status if rec else "unknown"
             rid = rec.id if rec else None
-            native_id = native_by_internal.get(str(meeting_id), str(meeting_id))
+            native_id, platform = meeting_refs.get(str(meeting_id), (str(meeting_id), None))
+
             if status == "completed" and rid is not None:
                 cached = self.downloader.local_path(rid) is not None
                 link_text = "Download (saved)" if cached else "Download"
-                action = f'<a href="/download?native_id={html.escape(native_id)}">{link_text}</a>'
+                recording_action = f'<a href="/download?native_id={html.escape(native_id)}">{link_text}</a>'
             else:
-                action = '<span class="hint">(not ready)</span>'
-            parts.append("<tr><td>{}</td><td>{}</td><td>{}</td></tr>".format(html.escape(native_id), html.escape(str(status)), action))
+                recording_action = '<span class="hint">(not ready)</span>'
+
+            if status == "completed" and platform:
+                t_cached = self.transcript_downloader.local_path(platform, native_id) is not None
+                t_link_text = "Download (saved)" if t_cached else "Download"
+                transcript_action = (
+                    '<a href="/download_transcript?native_id={native_id}&platform={platform}">{text}</a>'
+                ).format(native_id=html.escape(native_id), platform=html.escape(platform), text=t_link_text)
+            else:
+                transcript_action = '<span class="hint">(not ready)</span>'
+
+            parts.append(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+                    html.escape(native_id), html.escape(str(status)), recording_action, transcript_action
+                )
+            )
         parts.append("</table>")
         parts.append(
-            '<p class="hint">Click Download to save a recording straight from the browser, or run '
-            "<code>vexa-watch-recordings</code> (or put it on a cron schedule) to "
-            "auto-download every new completed recording into recordings/.</p>"
+            '<p class="hint">Click Download to save a recording or transcript straight from the browser. '
+            "Both are also saved automatically once the Slack workflow confirms a meeting's outcome -- or "
+            "run <code>vexa-watch-recordings</code> (recordings only, on a schedule) / "
+            "<code>vexa-get-transcript &lt;native_id&gt;</code> (transcripts, one at a time) by hand.</p>"
         )
         return "".join(parts)
 
+    # -- cleanup ------------------------------------------------------------------------------
+
+    @staticmethod
+    def _wipe_dir(directory: Path) -> int:
+        """Delete every file directly inside `directory` (recordings/transcripts + their ledgers
+        and .master.json sidecars) -- not the directory itself, so RecordingDownloader/
+        TranscriptDownloader don't have to recreate it on next use."""
+        directory = Path(directory)
+        if not directory.exists():
+            return 0
+        removed = 0
+        for path in directory.iterdir():
+            if path.is_file():
+                try:
+                    path.unlink()
+                    removed += 1
+                except OSError as exc:
+                    print(f"[planner_ui] could not delete {path}: {exc}")
+        return removed
+
+    def _prune_dead_watch_state(self) -> int:
+        """Remove "watching"/"prompted" entries for meetings that are already terminal or no
+        longer resolvable at all -- a safety net for watches that should have been cleared by the
+        normal outcome flow but weren't (e.g. a crash mid-report), not something the button needs
+        to touch on a healthy run."""
+        state = self.watch_state.read_all()
+        status_cache: dict[str, bool] = {}
+
+        def is_dead(meeting_id: str) -> bool:
+            if meeting_id not in status_cache:
+                try:
+                    meeting = self.client.get_meeting(meeting_id)
+                    status_cache[meeting_id] = meeting.status in ("completed", "failed")
+                except VexaAPIError:
+                    status_cache[meeting_id] = True  # can't resolve it anymore -- treat as dead
+            return status_cache[meeting_id]
+
+        pruned = 0
+        for meeting_id in list(state.get("watching", {}).keys()):
+            if is_dead(meeting_id):
+                self.watch_state.remove_watch(meeting_id)
+                pruned += 1
+        for meeting_id in list(state.get("prompted", {}).keys()):
+            if is_dead(meeting_id):
+                self.watch_state.remove_prompted(meeting_id)
+                pruned += 1
+        return pruned
+
+    def cleanup_all(self) -> str:
+        """The planner UI's "Clean up" button -- a dev/test reset, not a production data-retention
+        feature. Cancels every still-cancelable ("scheduled"/"idle") meeting in Vexa's own queue,
+        wipes every local recording/transcript file, hides every terminal (completed/failed)
+        meeting and its recording from this UI's own tables, and prunes dead watch-state entries.
+        Never raises -- each step is independently guarded so one failure doesn't hide the others'
+        results from the person who clicked the button."""
+        lines: list[str] = []
+
+        cancelled = 0
+        try:
+            for meeting in self.client.list_scheduled_meetings():
+                if not meeting.id:
+                    continue
+                try:
+                    self.client.delete_meeting(meeting.id)
+                    cancelled += 1
+                except VexaAPIError:
+                    continue  # already claimed/terminal between listing and delete -- fine, skip
+            lines.append(f"Cancelled {cancelled} planned meeting(s) from the queue.")
+        except VexaAPIError as exc:
+            lines.append(f"Could not list/cancel planned meetings: {exc}")
+
+        # Vexa has no "delete a completed/failed meeting or recording" endpoint, so a terminal
+        # meeting stays in GET /meetings and GET /recordings forever -- there's nothing to cancel
+        # or delete on Vexa's side for these. Instead, remember their ids locally and have
+        # render_meeting_queue()/render_recordings() filter them out, so the button still actually
+        # empties the tables the person is looking at.
+        try:
+            terminal_ids = {
+                m.id for m in self.client.list_meetings() if m.id and m.status in ("completed", "failed")
+            }
+            recording_meeting_ids = {r.meeting_id for r in self.client.list_recordings() if r.meeting_id}
+            to_clear = terminal_ids | recording_meeting_ids
+            self.watch_state.mark_meetings_cleared(to_clear)
+            lines.append(f"Cleared {len(to_clear)} finished meeting(s)/recording(s) from the tables above.")
+        except VexaAPIError as exc:
+            lines.append(f"Could not clear finished meetings/recordings from view: {exc}")
+
+        try:
+            recordings_removed = self._wipe_dir(self.settings.recording_dir)
+            lines.append(f"Deleted {recordings_removed} local recording file(s).")
+        except Exception as exc:  # noqa: BLE001 -- report, don't let it block the remaining steps
+            lines.append(f"Could not clear recordings: {exc}")
+
+        try:
+            transcripts_removed = self._wipe_dir(self.settings.transcript_dir)
+            lines.append(f"Deleted {transcripts_removed} local transcript file(s).")
+        except Exception as exc:  # noqa: BLE001
+            lines.append(f"Could not clear transcripts: {exc}")
+
+        try:
+            pruned = self._prune_dead_watch_state()
+            noun = "entry" if pruned == 1 else "entries"
+            lines.append(f"Pruned {pruned} dead watch-state {noun}.")
+        except Exception as exc:  # noqa: BLE001
+            lines.append(f"Could not prune watch state: {exc}")
+
+        return "\n".join(lines)
+
     def resolve_recording_id_for_native_id(self, native_id: str) -> str | None:
-        native_by_internal = self._native_id_map()
-        internal_id = next((i for i, n in native_by_internal.items() if n == native_id), None)
+        meeting_refs = self._meeting_ref_map()
+        internal_id = next((i for i, (n, _p) in meeting_refs.items() if n == native_id), None)
         if internal_id is None:
             return None
         try:
@@ -450,6 +609,8 @@ class _PlannerRequestHandler(BaseHTTPRequestHandler):
             self._render()
         elif parsed.path == "/download":
             self._handle_download(parse_qs(parsed.query))
+        elif parsed.path == "/download_transcript":
+            self._handle_download_transcript(parse_qs(parsed.query))
         elif parsed.path == "/fragment/queue":
             self._send_fragment(self.planner.render_meeting_queue())
         elif parsed.path == "/fragment/recordings":
@@ -486,6 +647,37 @@ class _PlannerRequestHandler(BaseHTTPRequestHandler):
 
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
+        self.send_header("Content-Length", str(path.stat().st_size))
+        self.end_headers()
+        with open(path, "rb") as f:
+            self.wfile.write(f.read())
+
+    def _handle_download_transcript(self, query: dict) -> None:
+        native_id = (query.get("native_id") or [""])[0].strip()
+        platform = (query.get("platform") or [""])[0].strip()
+        if not native_id or not platform:
+            self.send_response(400)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"Missing native meeting id or platform")
+            return
+
+        # Transcripts are keyed directly by (platform, native_id) -- no numeric-id lookup needed
+        # here the way /download resolves a recording_id first.
+        try:
+            path = self.planner.transcript_downloader.local_path(platform, native_id)
+            if path is None:
+                _transcript, path = self.planner.transcript_downloader.download(platform, native_id)
+        except Exception as exc:  # noqa: BLE001 -- reported straight to the browser
+            self.send_response(502)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(f"Could not fetch transcript for {platform}/{native_id}: {exc}".encode())
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
         self.send_header("Content-Length", str(path.stat().st_size))
         self.end_headers()
@@ -562,6 +754,11 @@ class _PlannerRequestHandler(BaseHTTPRequestHandler):
             ).format(html.escape(scheduled_at), html.escape(json.dumps(meeting.raw, indent=2)))
         self._render(msg)
 
+    def _handle_cleanup(self) -> None:
+        summary = self.planner.cleanup_all()
+        msg = '<div class="msg ok">Cleanup complete.\n{}</div>'.format(html.escape(summary))
+        self._render(msg)
+
     def do_POST(self) -> None:
         if self.path == "/delete_meeting":
             self._handle_delete_meeting()
@@ -569,6 +766,8 @@ class _PlannerRequestHandler(BaseHTTPRequestHandler):
             self._handle_stop_bot()
         elif self.path == "/plan":
             self._handle_plan()
+        elif self.path == "/cleanup":
+            self._handle_cleanup()
         else:
             self.send_response(404)
             self.end_headers()

@@ -1,0 +1,84 @@
+{
+    "id": 10,
+    "user_id": 1,
+    "platform": "teams",
+    "native_meeting_id": "388426895179923",
+    "constructed_meeting_url": "https://teams.microsoft.com/meet/388426895179923?p=bFw7axZUQfI9oGhxrc",
+    "status": "active",
+    "bot_container_id": "mtg-10-c99403e0",
+    "start_time": "2026-08-12T10:12:38.339041Z",
+    "end_time": null,
+    "completion_reason": null,
+    "failure_stage": null,
+    "shared": false,
+    "created_at": "2026-08-12T10:11:38.638785Z",
+    "updated_at": "2026-08-12T10:16:41.860880Z",
+    "data": {
+        "recordings": [
+            {
+                "id": 291870625594,
+                "source": "bot",
+                "status": "completed",
+                "user_id": 1,
+                "created_at": "2026-08-12T10:12:56.207311Z",
+                "meeting_id": 10,
+                "media_files": [
+                    {
+                        "id": 944796138684,
+                        "type": "audio",
+                        "format": "webm",
+                        "is_final": true,
+                        "metadata": {
+                            "sample_rate": 16000
+                        },
+                        "chunk_seq": 13,
+                        "created_at": "2026-08-12T10:16:41.864819Z",
+                        "chunk_count": 16,
+                        "finalized_at": null,
+                        "finalized_by": null,
+                        "storage_path": "recordings/1/291870625594/c99403e0-c08c-49d6-b473-ef4f94d51484/audio/000012.webm",
+                        "first_chunk_at": "2026-08-12T10:12:56.207349Z",
+                        "file_size_bytes": 2255363,
+                        "storage_backend": "minio",
+                        "duration_seconds": null,
+                        "last_chunk_size_bytes": 136035
+                    }
+                ],
+                "session_uid": "c99403e0-c08c-49d6-b473-ef4f94d51484",
+                "completed_at": "2026-08-12T10:16:11.246170Z",
+                "playback_url": {
+                    "audio": "/recordings/291870625594/master?type=audio",
+                    "video": null
+                }
+            }
+        ],
+        "webhook_url": "http://host.docker.internal:8788/webhooks/vexa",
+        "webhook_events": {
+            "meeting.completed": true
+        },
+        "webhook_secret": "3e9642311234de6d26779236e885e11db943d4e0e49cf8080ca3e67e9c1f218c",
+        "recording_enabled": true,
+        "status_transition": [
+            {
+                "to": "joining",
+                "from": null,
+                "source": "bot_callback",
+                "timestamp": "2026-08-12T10:11:46.210868Z"
+            },
+            {
+                "to": "awaiting_admission",
+                "from": "joining",
+                "source": "bot_callback",
+                "timestamp": "2026-08-12T10:12:09.157204Z"
+            },
+            {
+                "to": "active",
+                "from": "awaiting_admission",
+                "source": "bot_callback",
+                "timestamp": "2026-08-12T10:12:38.330094Z"
+            }
+        ],
+        "transcribe_enabled": true,
+        "constructed_meeting_url": "https://teams.microsoft.com/meet/388426895179923?p=bFw7axZUQfI9oGhxrc"
+    }
+}

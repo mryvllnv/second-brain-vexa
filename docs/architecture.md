@@ -53,6 +53,24 @@ ClickUp           (approved action items created as tasks)
 - What the approval gate looks like (Slack approval, a review UI, email) and who approves.
 - ClickUp write-back: which list/space, task fields mapped from action items, dedupe logic for
   reruns.
+- **Downstream delivery target for recordings/transcripts.** In this repo's current scope
+  they're downloaded and kept locally — in the real implementation they instead get processed
+  and sent to Onyx for indexing, not saved to disk for a person to retrieve directly. Everything
+  Slack-facing that assumes "here's a local file/download link" (see
+  `docs/slack-planner-integration-plan.md`'s recording/transcript delivery options) needs
+  revisiting once this is settled — the Slack UX might end up being "here's a link into Onyx" or
+  "ask the agent" rather than a file at all.
+- **Who owns transcription: Vexa's own self-hosted STT (already built and working in this repo,
+  see `docs/known-issues.md` for its current performance caveats) vs. an in-house metadata
+  enrichment pipeline downstream of Onyx (the original plan in "Decisions made so far" above,
+  before Vexa's own transcription got built out this session).** This is a real, currently-open
+  reversal of an earlier decision, not just a new question — worth explicitly re-deciding rather
+  than defaulting to whichever one happens to be already wired up.
+- **Which agent handles the knowledge/chat layer: Vexa's own built-in agent, or Onyx's existing
+  chat agent architecture.** "Decisions made so far" above already rules out Vexa's agent in favor
+  of Onyx, on the reasoning that Onyx already has an established knowledge base and reusing it is
+  more sustainable than standing up a second, parallel agent system — flagging here so it isn't
+  silently relitigated later without noting that reasoning.
 
 ## Not in scope for this POC
 
