@@ -297,7 +297,7 @@ class MeetingCardFormatter:
             f"🕒 Started: {started_display}\n"
             f"🕔 Ended: {ended_display}\n"
             f"⏱️ Duration: {duration_display}\n"
-            f"⚠️ Reason: {outcome.reason}"
+            f"⚠️ Reason: {cls.friendly_stop_reason(outcome.reason) or 'unknown'}"
         )
         retry_element = cls.retry_action_element(native_id)
         return cls.attachment(status_text, "danger", [retry_element] if retry_element else None)

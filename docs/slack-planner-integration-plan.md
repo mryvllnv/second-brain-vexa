@@ -70,8 +70,23 @@ all-or-nothing choice.
 
 ## Rollout plan
 
-1. Build `/vexa-plan` and `/vexa-queue` first — the two highest-value replacements, and the ones
-   that remove the biggest reason to open the planner UI at all.
+1. **Done.** `/vexa-plan` and `/vexa-queue` — the two highest-value replacements, and the ones
+   that remove the biggest reason to open the planner UI at all. Implemented in
+   `src/vexa_poc/slack/planner_commands.py` (`PlannerCommands`), registered onto the same Bolt app
+   `SlackMeetingBot` already owns (see `src/vexa_poc/slack/bot.py`) — the existing prompt/dispatch/
+   outcome/stop-bot handlers are untouched.
+   - `/vexa-plan` opens a modal (link, a combined date+time picker, optional title, optional
+     silence minutes) and plans the meeting via the same `VexaClient.plan_meeting()` the form used
+     — confirmation posts as an ephemeral message to whoever submitted it.
+   - `/vexa-queue [filter]` posts the current queue in-channel (same statuses/15→10-row cap logic
+     as the old table, filtered by title/native id if a filter arg is given), each meeting with a
+     "View log" button (opens the status-transition history in a modal, fetched on click) and a
+     "Cancel" button for still-cancelable (`scheduled`/`idle`) entries, gated by Slack's built-in
+     `confirm` dialog.
+   - Access control: anyone in the channel can use both, matching today's planner UI (no auth
+     layer there either) — confirmed as the intended behavior for this pass.
+   - Both need to be added under "Slash Commands" in the Slack app config; no Request URL needed
+     over Socket Mode, same as the existing buttons/app_mention.
 2. Switch transcript delivery to direct upload (Option A) on the existing outcome message — small,
    low-risk, immediately removes one HTTP endpoint's reason to exist.
 3. Add `/vexa-recordings` with on-click upload (Option B) and `/vexa-cleanup`.

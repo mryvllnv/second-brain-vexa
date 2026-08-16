@@ -100,6 +100,33 @@ right after an eviction with transcription on — give it time roughly proportio
 length before assuming something's actually stuck (see the stuck-in-stopping safety net above for
 what happens if it's genuinely stuck rather than just slow).
 
+## Known behavior (not a bug) — the recording/transcript can be downloadable before the bot is confirmed done
+
+**What it looks like:** the planner UI's recordings table can already show a `completed` recording
+with working Download links for a meeting whose queue entry above it still says "Finished —
+recording ready (evicted)" is not yet reported (or, seen live: still showed as if the bot were
+in the meeting), i.e. before Vexa's own meeting status and this project's Slack outcome report have
+actually caught up. Downloading the transcript at that point returned only 2 segments; downloading
+it again after the bot was fully confirmed evicted returned 7 — the full, final set.
+
+**Root cause:** `GET /recordings` and `GET /transcripts/{platform}/{native_id}` are independent
+endpoints from `GET /meetings` — a recording can flip to `status: completed` (audio upload done)
+and the transcript endpoint can already have live/in-progress segments queued up, both before the
+*meeting's own* status has finished transitioning to `completed` and before this project's outcome
+poller has confirmed and reported it. Transcript segments in particular stream in continuously
+while a meeting is active/finishing up (see `Transcript.from_api`'s own docstring: a segment can be
+`completed=False`, i.e. still a live draft) — fetching mid-stream is a legitimate, partial snapshot,
+not an error.
+
+**Practical takeaway:** a recording/transcript being downloadable from the planner UI's table is
+**not** the same signal as the Slack outcome card / queue status actually going final. This project
+already only fetches+saves a transcript automatically once `outcome.success` is confirmed true (see
+`MeetingWorkflow._fetch_transcript_node`) — this note is about the planner UI's *manual* Download
+links and the raw `vexa-get-transcript` CLI, which hit these endpoints directly and will happily
+return whatever's there right now, complete or not. Treat a manually-downloaded transcript as
+possibly-partial until the corresponding Slack outcome card (or the queue entry's status) has
+actually gone final.
+
 ## Vexa-native mechanisms worth knowing about (not bugs — just easy to accidentally reinvent)
 
 - **`evicted`** — Vexa's own bot detects being removed from a meeting (Teams: watches for the

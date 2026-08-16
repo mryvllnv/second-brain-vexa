@@ -101,3 +101,85 @@ tracking separately since they're easy to skip in normal feature testing.
 5. `config/.env`'s `TRANSCRIBE_ENABLED` differs from Vexa's own deployment `.env` setting →
    confirm which one actually governs bot behavior for a given test (see `docs/known-issues.md`'s
    open item on this — worth a dedicated regression test once/if that gets root-caused upstream)
+
+## 4. Slack planner commands — `/vexa-plan`, `/vexa-queue` *(new category)*
+
+Covers `src/vexa_poc/slack/planner_commands.py` (rollout step 1 of
+`docs/slack-planner-integration-plan.md`), replacing the planner UI's plan form and queue table.
+The planner UI itself is untouched and still works — these are the same underlying calls
+(`VexaClient.plan_meeting()`, `list_meetings()`, `delete_meeting()`) reached from Slack instead.
+
+### 4.1 `/vexa-plan` happy paths
+
+1. `/vexa-plan` → modal opens → fill link, date/time, title, silence minutes → Submit → ephemeral
+   "Planned ..." confirmation, visible only to the submitter → meeting shows up in `/vexa-queue`
+   and the planner UI's queue table identically
+2. `/vexa-plan` → fill only the required fields (link + date/time, leave title and silence blank)
+   → submits successfully, falls back to the same defaults `plan_meeting()` always used
+   (untitled-meeting display fallback, no `automatic_leave` override)
+3. Meeting planned via `/vexa-plan` reaches its lead time → the normal Slack prompt (Yes/No card)
+   fires exactly the same as a meeting planned through the planner UI — no different code path
+   after `plan_meeting()` returns
+
+### 4.2 `/vexa-plan` edge cases
+
+1. Submit with no meeting link → in-modal field error on that block, submission blocked, no
+   `POST /meetings` call made
+2. Submit with no date/time selected → in-modal field error on the date/time block
+3. Submit with a non-numeric value in the silence-minutes field → in-modal field error on that
+   block, other valid fields aren't lost (Slack modals preserve entered values on a validation
+   error)
+4. Submit all fields valid, but `plan_meeting()` fails (Vexa unreachable, 4xx/5xx) → modal closes
+   (ack already sent), failure reported via the same ephemeral message channel as a success would
+   use — confirm it doesn't fail silently just because the error surfaces after `ack()`
+5. Two people submit `/vexa-plan` for the exact same meeting link/time closely together → both
+   succeed independently (Vexa has no idempotency check here); confirm this is expected/acceptable
+   rather than something this project should dedupe
+6. Submit from a DM with the bot (no channel context) vs. from the shared meeting channel → both
+   should behave the same; confirm the confirmation still reaches the right person either way
+
+### 4.3 `/vexa-queue` happy paths
+
+1. `/vexa-queue` with no filter → posts in-channel, visible to everyone, listing meetings in the
+   same status set / same 10-row-cap-on-recency ordering as the planner UI's queue table
+2. `/vexa-queue standup` → only rows whose title or native id contains "standup" (case-insensitive)
+   are shown; a no-match filter shows the "no meetings match" message instead of an empty list
+3. Click "View log" on a meeting row → modal opens with that meeting's status-transition history,
+   formatted the same way as the planner UI's expandable log — fetched fresh at click time, not
+   stale data from when `/vexa-queue` was originally posted
+4. Click "Cancel" on a `scheduled`/`idle` row → Slack's confirm dialog appears first → confirm →
+   meeting is cancelled in Vexa and the same message updates in place to no longer show that row
+   (not a new message, and not a stale row with a dead button)
+5. Click "Cancel" and then "Nevermind" on the confirm dialog → no `DELETE /meetings` call made,
+   message unchanged
+
+### 4.4 `/vexa-queue` edge cases
+
+1. No meetings match `QUEUE_STATUSES_TO_SHOW` at all (fresh install / everything already cleared)
+   → "no meetings yet" message, not an empty blocks array or an error
+2. More than 10 meetings currently in-scope → only the 10 most recently updated are shown; confirm
+   this matches what a person would expect vs. the planner UI's own 15-row cap (deliberately
+   different — worth deciding if these should match)
+3. A meeting in the queue has no `native_meeting_id` yet (very early in dispatch) → row still
+   renders without erroring, just omits the `id:` bit rather than showing "None"
+4. Click "Cancel" on a row that became un-cancelable between `/vexa-queue` being posted and the
+   click (a bot got dispatched against it in the meantime, or Vexa 409s) → failure reported via an
+   ephemeral message to the clicker, the shared message is left as-is rather than corrupted by a
+   failed re-render
+5. Click "View log" on a meeting that no longer resolves (`GET /meetings/{id}` fails) → modal still
+   opens, showing the error text instead of a blank/broken modal
+6. `/vexa-queue` posted, then the same meeting gets cleared via the planner UI's "Clean up
+   everything" button before anyone clicks its buttons → clicking "View log"/"Cancel" on that now
+   stale row still resolves against Vexa directly (doesn't depend on the message staying in sync
+   with `cleared_meeting_ids`) — confirm the UX here is acceptable or whether stale rows should be
+   handled some other way
+7. Very long activity log (many status transitions on a meeting that flapped or was retried
+   several times) → the modal's log text is truncated to the most recent activity rather than
+   erroring on Slack's 3000-character text-object limit
+
+### 4.5 Access-control note
+
+Both commands are open to anyone in the channel by design (matches the planner UI, which has no
+auth layer either) — not a gap to test around, just worth confirming stays true as this expands to
+`/vexa-recordings`/`/vexa-cleanup` in later rollout steps, where "anyone can delete/cleanup" may
+need revisiting (see the plan doc's open questions).

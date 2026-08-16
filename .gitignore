@@ -1,7 +1,7 @@
 config/.env
 config/vexa_watch_state.json
 logs/
-transcripts/*.json
+transcripts/*
 !transcripts/.gitkeep
 recordings/*
 !recordings/.gitkeep
