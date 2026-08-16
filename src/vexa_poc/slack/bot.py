@@ -5,15 +5,15 @@ Retry buttons dispatch/outcome cards carry, plus one app_mention command to (re)
 by meeting id -- e.g. "@Bot send vexa 12" -- since answering "No", or letting a prompt's buttons
 go stale, otherwise left no way to send Vexa to a meeting short of replanning it from scratch.
 
-Also wires up PlannerCommands (see planner_commands.py), which adds the `/vexa-plan` and
-`/vexa-queue` slash commands -- the Slack-native replacement for the planner UI's plan-a-meeting
-form and meeting queue table.
+Also wires up PlannerCommands (see planner_commands.py), which adds the `/vexa-plan`, `/vexa-queue`,
+and `/vexa-cleanup` slash commands -- the Slack-native replacement for the planner UI's
+plan-a-meeting form, meeting queue table, and "Clean up everything" button.
 
 The app_mention command needs "Event Subscriptions" turned on for this Slack app (separate toggle
 from the "Interactivity & Shortcuts" the buttons need) with the "app_mentions:read" bot scope
 subscribed to the "app_mention" event -- still no Request URL needed, Socket Mode delivers events
-the same way it delivers button clicks. `/vexa-plan` and `/vexa-queue` need to be added under
-"Slash Commands" in the Slack app config -- also no Request URL needed over Socket Mode.
+the same way it delivers button clicks. `/vexa-plan`, `/vexa-queue`, and `/vexa-cleanup` need to be
+added under "Slash Commands" in the Slack app config -- also no Request URL needed over Socket Mode.
 
 Run it:
 
@@ -58,7 +58,7 @@ class SlackMeetingBot:
         # Slack-native replacement for the planner UI's plan form + queue table (rollout step 1
         # of docs/slack-planner-integration-plan.md) -- registers its own commands/actions onto
         # this same app, kept in its own class so it doesn't touch anything above this line.
-        self.planner_commands = PlannerCommands(self.app, self.client, self.watch_state)
+        self.planner_commands = PlannerCommands(self.app, self.client, self.watch_state, self.settings)
 
     @classmethod
     def from_settings(cls, settings: Settings | None = None) -> "SlackMeetingBot":

@@ -25,8 +25,10 @@ import sys
 import threading
 from datetime import datetime, timezone
 
+from ..core.cleanup import run_cleanup
 from ..core.exceptions import VexaAPIError
 from ..core.models import PLATFORM_LABELS, Meeting
+from ..core.settings import Settings
 from ..core.watch_state import WatchStateStore
 from ..vexa.api_client import VexaClient
 from .cards import MeetingCardFormatter as Cards
@@ -128,10 +130,11 @@ def _format_transition(t: dict) -> str:
 
 
 class PlannerCommands:
-    def __init__(self, app, client: VexaClient, watch_state: WatchStateStore):
+    def __init__(self, app, client: VexaClient, watch_state: WatchStateStore, settings: Settings):
         self.app = app
         self.client = client
         self.watch_state = watch_state
+        self.settings = settings
         self._register_handlers()
 
     def _register_handlers(self) -> None:
@@ -140,6 +143,8 @@ class PlannerCommands:
         self.app.command("/vexa-queue")(self._on_vexa_queue)
         self.app.action("vexa_view_log")(self._on_view_log)
         self.app.action("vexa_cancel_meeting")(self._on_cancel_meeting)
+        self.app.command("/vexa-cleanup")(self._on_vexa_cleanup)
+        self.app.action("vexa_confirm_cleanup")(self._on_confirm_cleanup)
 
     # -- /vexa-plan -------------------------------------------------------------------------
 
@@ -360,3 +365,66 @@ class PlannerCommands:
             return
         blocks = self._build_queue_blocks(filter_text or None)
         client.chat_update(channel=channel, ts=message_ts, blocks=blocks, text="Meeting queue")
+
+    # -- /vexa-cleanup ------------------------------------------------------------------------
+    #
+    # Ephemeral (only visible to whoever ran it) -- this mirrors the planner UI's own
+    # "Clean up everything" button 1:1, including its confirm-before-destroy step, via Slack's
+    # native `confirm` field on the button instead of a JS confirm() dialog. The actual cleanup
+    # logic lives in core/cleanup.py's run_cleanup(), shared with the planner UI.
+
+    _CLEANUP_WARNING = (
+        "This cancels every still-planned meeting, deletes local recording/transcript files, "
+        "hides finished meetings/recordings from the queue view, and prunes dead watch-state "
+        "entries. This cannot be undone."
+    )
+
+    def _on_vexa_cleanup(self, ack, respond, logger) -> None:
+        ack()
+        respond(
+            response_type="ephemeral",
+            text=self._CLEANUP_WARNING,
+            blocks=[
+                {"type": "section", "text": {"type": "mrkdwn", "text": f":broom: {self._CLEANUP_WARNING}"}},
+                {
+                    "type": "actions",
+                    "elements": [
+                        {
+                            "type": "button",
+                            "text": {"type": "plain_text", "text": "Clean up everything"},
+                            "style": "danger",
+                            "action_id": "vexa_confirm_cleanup",
+                            "confirm": {
+                                "title": {"type": "plain_text", "text": "Clean up everything?"},
+                                "text": {"type": "plain_text", "text": self._CLEANUP_WARNING},
+                                "confirm": {"type": "plain_text", "text": "Clean up"},
+                                "deny": {"type": "plain_text", "text": "Nevermind"},
+                            },
+                        }
+                    ],
+                },
+            ],
+        )
+
+    def _cleanup_in_background(self, respond, user_id: str | None) -> None:
+        try:
+            summary = run_cleanup(self.client, self.watch_state, self.settings)
+            text = f":white_check_mark: Cleanup complete.\n{summary}"
+        except Exception as exc:  # noqa: BLE001 -- must still tell the person who confirmed it
+            print(f"[slack] run_cleanup crashed: {exc!r}", file=sys.stderr)
+            text = f":warning: Cleanup failed: {exc}"
+        try:
+            respond(response_type="ephemeral", replace_original=True, text=text)
+        except Exception as exc:  # noqa: BLE001 -- cosmetic notification, must not raise into the thread
+            print(f"[slack] could not post cleanup result: {exc!r}", file=sys.stderr)
+
+    def _on_confirm_cleanup(self, ack, body: dict, respond, logger) -> None:
+        ack()
+        user_id = body.get("user", {}).get("id")
+        logger.info("vexa_confirm_cleanup clicked by user=%s", user_id)
+        respond(
+            response_type="ephemeral",
+            replace_original=True,
+            text=":broom: Cleaning up...",
+        )
+        threading.Thread(target=self._cleanup_in_background, args=(respond, user_id), daemon=True).start()

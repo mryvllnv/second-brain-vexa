@@ -25,10 +25,10 @@ import json
 import sys
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from ..vexa.api_client import VexaClient
+from ..core.cleanup import run_cleanup
 from ..core.exceptions import VexaAPIError
 from ..core.models import Meeting, Recording
 from ..vexa.recordings import RecordingDownloader
@@ -440,111 +440,12 @@ class PlannerUIServer:
 
     # -- cleanup ------------------------------------------------------------------------------
 
-    @staticmethod
-    def _wipe_dir(directory: Path) -> int:
-        """Delete every file directly inside `directory` (recordings/transcripts + their ledgers
-        and .master.json sidecars) -- not the directory itself, so RecordingDownloader/
-        TranscriptDownloader don't have to recreate it on next use."""
-        directory = Path(directory)
-        if not directory.exists():
-            return 0
-        removed = 0
-        for path in directory.iterdir():
-            if path.is_file():
-                try:
-                    path.unlink()
-                    removed += 1
-                except OSError as exc:
-                    print(f"[planner_ui] could not delete {path}: {exc}")
-        return removed
-
-    def _prune_dead_watch_state(self) -> int:
-        """Remove "watching"/"prompted" entries for meetings that are already terminal or no
-        longer resolvable at all -- a safety net for watches that should have been cleared by the
-        normal outcome flow but weren't (e.g. a crash mid-report), not something the button needs
-        to touch on a healthy run."""
-        state = self.watch_state.read_all()
-        status_cache: dict[str, bool] = {}
-
-        def is_dead(meeting_id: str) -> bool:
-            if meeting_id not in status_cache:
-                try:
-                    meeting = self.client.get_meeting(meeting_id)
-                    status_cache[meeting_id] = meeting.status in ("completed", "failed")
-                except VexaAPIError:
-                    status_cache[meeting_id] = True  # can't resolve it anymore -- treat as dead
-            return status_cache[meeting_id]
-
-        pruned = 0
-        for meeting_id in list(state.get("watching", {}).keys()):
-            if is_dead(meeting_id):
-                self.watch_state.remove_watch(meeting_id)
-                pruned += 1
-        for meeting_id in list(state.get("prompted", {}).keys()):
-            if is_dead(meeting_id):
-                self.watch_state.remove_prompted(meeting_id)
-                pruned += 1
-        return pruned
-
     def cleanup_all(self) -> str:
         """The planner UI's "Clean up" button -- a dev/test reset, not a production data-retention
-        feature. Cancels every still-cancelable ("scheduled"/"idle") meeting in Vexa's own queue,
-        wipes every local recording/transcript file, hides every terminal (completed/failed)
-        meeting and its recording from this UI's own tables, and prunes dead watch-state entries.
-        Never raises -- each step is independently guarded so one failure doesn't hide the others'
-        results from the person who clicked the button."""
-        lines: list[str] = []
-
-        cancelled = 0
-        try:
-            for meeting in self.client.list_scheduled_meetings():
-                if not meeting.id:
-                    continue
-                try:
-                    self.client.delete_meeting(meeting.id)
-                    cancelled += 1
-                except VexaAPIError:
-                    continue  # already claimed/terminal between listing and delete -- fine, skip
-            lines.append(f"Cancelled {cancelled} planned meeting(s) from the queue.")
-        except VexaAPIError as exc:
-            lines.append(f"Could not list/cancel planned meetings: {exc}")
-
-        # Vexa has no "delete a completed/failed meeting or recording" endpoint, so a terminal
-        # meeting stays in GET /meetings and GET /recordings forever -- there's nothing to cancel
-        # or delete on Vexa's side for these. Instead, remember their ids locally and have
-        # render_meeting_queue()/render_recordings() filter them out, so the button still actually
-        # empties the tables the person is looking at.
-        try:
-            terminal_ids = {
-                m.id for m in self.client.list_meetings() if m.id and m.status in ("completed", "failed")
-            }
-            recording_meeting_ids = {r.meeting_id for r in self.client.list_recordings() if r.meeting_id}
-            to_clear = terminal_ids | recording_meeting_ids
-            self.watch_state.mark_meetings_cleared(to_clear)
-            lines.append(f"Cleared {len(to_clear)} finished meeting(s)/recording(s) from the tables above.")
-        except VexaAPIError as exc:
-            lines.append(f"Could not clear finished meetings/recordings from view: {exc}")
-
-        try:
-            recordings_removed = self._wipe_dir(self.settings.recording_dir)
-            lines.append(f"Deleted {recordings_removed} local recording file(s).")
-        except Exception as exc:  # noqa: BLE001 -- report, don't let it block the remaining steps
-            lines.append(f"Could not clear recordings: {exc}")
-
-        try:
-            transcripts_removed = self._wipe_dir(self.settings.transcript_dir)
-            lines.append(f"Deleted {transcripts_removed} local transcript file(s).")
-        except Exception as exc:  # noqa: BLE001
-            lines.append(f"Could not clear transcripts: {exc}")
-
-        try:
-            pruned = self._prune_dead_watch_state()
-            noun = "entry" if pruned == 1 else "entries"
-            lines.append(f"Pruned {pruned} dead watch-state {noun}.")
-        except Exception as exc:  # noqa: BLE001
-            lines.append(f"Could not prune watch state: {exc}")
-
-        return "\n".join(lines)
+        feature. Thin wrapper around core/cleanup.py's run_cleanup(), which is also what Slack's
+        `/vexa-cleanup` command calls -- kept in one place so a fix to the cleanup logic itself
+        fixes both entry points at once."""
+        return run_cleanup(self.client, self.watch_state, self.settings)
 
     def resolve_recording_id_for_native_id(self, native_id: str) -> str | None:
         meeting_refs = self._meeting_ref_map()

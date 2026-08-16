@@ -14,7 +14,7 @@ same place the rest of this workflow already lives.
 | Delete a planned meeting | Button next to each `scheduled`/`idle` entry in `/vexa-queue`'s response | `button` action, same guard as today (only offered while still cancelable) |
 | Stop a running bot | Already exists (Stop bot button on the dispatch/outcome card) | No change needed |
 | Recordings/transcripts table + Download links | Recording + transcript **attached directly to the outcome message** once confirmed | `files_upload_v2`, not a download link — removes the need for any HTTP server at all (see below) |
-| Cleanup button | `/vexa-cleanup` slash command | Posts an ephemeral confirm button (Slack's built-in `confirm` dialog on the button, mirroring today's `onsubmit="return confirm(...)"`) before actually running `cleanup_all()` |
+| Cleanup button | `/vexa-cleanup` slash command — **done** | Posts an ephemeral confirm button (Slack's built-in `confirm` dialog on the button, mirroring today's `onsubmit="return confirm(...)"`) before actually running `run_cleanup()` |
 | Live filter box | Optional argument to `/vexa-queue`, e.g. `/vexa-queue standup` | Slash command text arg filters server-side before posting |
 | Freshness indicator / auto-refresh | Not needed — a slash command response is fresh at the moment it's requested | — |
 
@@ -87,12 +87,25 @@ all-or-nothing choice.
      layer there either) — confirmed as the intended behavior for this pass.
    - Both need to be added under "Slash Commands" in the Slack app config; no Request URL needed
      over Socket Mode, same as the existing buttons/app_mention.
-2. Switch transcript delivery to direct upload (Option A) on the existing outcome message — small,
-   low-risk, immediately removes one HTTP endpoint's reason to exist.
-3. Add `/vexa-recordings` with on-click upload (Option B) and `/vexa-cleanup`.
-4. Once all four are in daily use and trusted, retire `vexa-planner-ui` from the default `vexa-
-   services` set — keep the code around as a debugging fallback (it's genuinely useful for fast
-   local iteration), just not part of the production run path.
+2. **Done.** `/vexa-cleanup` — the confirm-gated replacement for the planner UI's "Clean up
+   everything" button. Deliberately built ahead of the rest of step 3 (`/vexa-recordings`) and
+   step 2 (transcript direct-upload) since it doesn't depend on the still-open downstream-delivery
+   question (see "Blocked on" above) — cancelling planned meetings, wiping local files, and
+   pruning watch state are unaffected by where recordings/transcripts eventually end up.
+   - The actual cleanup logic (cancel scheduled meetings, mark terminal meetings/recordings
+     cleared, wipe local recording/transcript files, prune dead watch state) was extracted out of
+     `planner_ui.py` into `src/vexa_poc/core/cleanup.py`'s `run_cleanup()`, shared by both the
+     planner UI's button and this command — the planner UI's behavior is unchanged, just delegated.
+   - `/vexa-cleanup` posts an ephemeral message (only visible to whoever ran it) with a button
+     carrying Slack's native `confirm` dialog, mirroring the planner UI's `onsubmit="return
+     confirm(...)"`. Confirming replaces the message with a "Cleaning up..." state, then the same
+     summary text the planner UI's button already produces.
+3. Switch transcript delivery to direct upload (Option A) on the existing outcome message — small,
+   low-risk, immediately removes one HTTP endpoint's reason to exist. Add `/vexa-recordings` with
+   on-click upload (Option B). Both still blocked on the downstream-delivery decision above.
+4. Once everything above is in daily use and trusted, retire `vexa-planner-ui` from the default
+   `vexa-services` set — keep the code around as a debugging fallback (it's genuinely useful for
+   fast local iteration), just not part of the production run path.
 
 ## Open questions to confirm before building
 
