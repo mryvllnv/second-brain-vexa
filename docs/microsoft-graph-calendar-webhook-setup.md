@@ -10,6 +10,13 @@ notification to a public HTTPS endpoint this project runs, which fetches the eve
 calls `plan_meeting()` — the same call `/vexa-plan` already makes, just triggered by the calendar
 instead of a person.
 
+**Status: implemented.** The receiver, subscription bootstrap, and renewal loop described in Step
+5 are built at `src/vexa_poc/web/graph_calendar_webhook.py` (`vexa-graph-webhook` entry point,
+`graph-webhook` launchd service) — Step 5's code block is the real module now, not a sketch. What's
+left is Steps 1–4 (the Entra ID app registration itself, which nobody can do on your behalf) and
+Steps 6–8 (a public endpoint, the actual subscription creation via `ensure_subscriptions()` running
+on startup, and a live end-to-end test).
+
 ## Prerequisites
 
 - An account with **Global Administrator** or **Application Administrator** rights in the org's
@@ -265,6 +272,29 @@ graph_webhook_public_url: str | None = None
 gives you a public HTTPS URL forwarding to your local process with the real response synchronously
 passed through (unlike `smee.io`, which doesn't work here — see the earlier answer on why). Note
 the URL; it'll be `https://<random>.ngrok-free.app` or similar.
+
+<sub>**Known blocker on this org's network (2026-08-17): both tunnel tools failed to connect at
+all.** `cloudflared` (default QUIC protocol) hung with `failed to dial to edge with quic: timeout:
+no recent network activity` — outbound UDP to Cloudflare's edge (port 7844) is blocked. Forcing
+`--protocol http2` (TCP instead of UDP, same port) didn't help either — the connection was actively
+reset (`TLS handshake with edge error: ... read: connection reset by peer`), which is a firewall
+*actively terminating* the connection rather than just dropping a blocked port, consistent with a
+deliberate corporate policy against tunnel-as-a-service tools (also consistent with the SSL
+inspection already observed on this network for unrelated HTTPS traffic — see the earlier `ngrok`
+Homebrew-cask download failure). `ngrok`'s own download site was also unreachable from this network,
+so it couldn't even be tested as a fallback. **Conclusion: local dev tunnels are not usable from
+this network as currently configured** — this isn't a code or config problem, it's a network
+policy blocking outbound tunnel traffic at the firewall. Options, in order of least to most
+effort:
+1. Ask IT to allow-list the relevant domains/ports for `*.trycloudflare.com` or ngrok's connect
+   endpoints, framed as "temporary public endpoint needed for a Microsoft Graph webhook
+   integration."
+2. Test from a network without this filtering (a personal hotspot, home network) purely to prove
+   the receiver code works end to end, before worrying about where it's hosted long-term.
+3. Skip tunnels entirely and host `vexa-graph-webhook` on a small always-on box with a real public
+   IP (a cheap VPS, a free-tier cloud VM) — arguably the right answer for production anyway (see
+   "For production" below), so if tunnels are dead-on-arrival here, this may be worth doing sooner
+   rather than later instead of continuing to fight the network.</sub>
 
 **For production:** this needs a stable, always-on public HTTPS URL — a tunnel URL that changes on
 every restart means re-creating the subscription each time. Deploy `graph_calendar_webhook.py`

@@ -15,7 +15,8 @@ Usage:
     vexa-services status  [service]
     vexa-services logs    [service]   # tails stdout+stderr; Ctrl+C to stop tailing
 
-service is one of: meeting-workflow, slack-app, planner-ui, webhook-server -- omit to target all.
+service is one of: meeting-workflow, slack-app, planner-ui, webhook-server, graph-webhook -- omit
+to target all.
 
 The plists hardcode this repo's absolute path and .venv location (see deploy/launchd/*.plist). If
 your checkout lives somewhere else, edit the ProgramArguments/WorkingDirectory/*Path entries in
@@ -32,7 +33,7 @@ from pathlib import Path
 
 from ..core.settings import REPO_ROOT
 
-SERVICES = ("meeting-workflow", "slack-app", "planner-ui", "webhook-server")
+SERVICES = ("meeting-workflow", "slack-app", "planner-ui", "webhook-server", "graph-webhook")
 
 
 class LaunchdService:

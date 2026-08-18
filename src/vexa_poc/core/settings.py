@@ -67,6 +67,20 @@ class Settings:
     webhook_public_url: str | None = None
     webhook_secret: str | None = None
 
+    # Microsoft Graph calendar change-notification webhook (automatic Teams meeting planning) --
+    # see graph_calendar_webhook.py and docs/microsoft-graph-calendar-webhook-setup.md.
+    graph_tenant_id: str | None = None
+    graph_client_id: str | None = None
+    graph_client_secret: str | None = None
+    graph_client_state: str | None = None
+    graph_webhook_port: int = 8789
+    graph_webhook_path: str = "/webhooks/graph-calendar"
+    graph_webhook_public_url: str | None = None
+    # Comma-separated user emails whose calendars get a subscription each -- see the setup doc's
+    # note on why application permissions don't auto-cover "everyone": each calendar needs its own
+    # explicit subscription regardless of how broad the underlying Calendars.Read grant is.
+    graph_watched_calendars: tuple[str, ...] = ()
+
     # Shared state file (fcntl-locked), used by meeting_workflow/slack_app/webhook_server
     watch_state_path: Path = DEFAULT_WATCH_STATE_PATH
 
@@ -116,6 +130,16 @@ class Settings:
             webhook_path=env("WEBHOOK_PATH", "/webhooks/vexa"),
             webhook_public_url=env("WEBHOOK_PUBLIC_URL") or None,
             webhook_secret=env("WEBHOOK_SECRET") or None,
+            graph_tenant_id=env("GRAPH_TENANT_ID") or None,
+            graph_client_id=env("GRAPH_CLIENT_ID") or None,
+            graph_client_secret=env("GRAPH_CLIENT_SECRET") or None,
+            graph_client_state=env("GRAPH_CLIENT_STATE") or None,
+            graph_webhook_port=int(env("GRAPH_WEBHOOK_PORT", "8789")),
+            graph_webhook_path=env("GRAPH_WEBHOOK_PATH", "/webhooks/graph-calendar"),
+            graph_webhook_public_url=env("GRAPH_WEBHOOK_PUBLIC_URL") or None,
+            graph_watched_calendars=tuple(
+                email.strip() for email in (env("GRAPH_WATCHED_CALENDARS", "") or "").split(",") if email.strip()
+            ),
             watch_state_path=Path(env("VEXA_WATCH_STATE_PATH", str(DEFAULT_WATCH_STATE_PATH))),
         )
         if require_slack:

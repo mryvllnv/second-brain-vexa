@@ -1,5 +1,7 @@
 [console_scripts]
 vexa-get-recording = vexa_poc.cli.get_recording:main
+vexa-get-transcript = vexa_poc.cli.get_transcript:main
+vexa-graph-webhook = vexa_poc.web.graph_calendar_webhook:main
 vexa-list-recordings = vexa_poc.cli.list_recordings:main
 vexa-meeting-workflow = vexa_poc.workflow.meeting_workflow:main
 vexa-plan-meeting = vexa_poc.cli.plan_meeting:main

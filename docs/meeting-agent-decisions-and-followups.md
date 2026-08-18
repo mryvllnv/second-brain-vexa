@@ -67,11 +67,16 @@ path but several unconfirmed prerequisites. Slack is deferred indefinitely.
 **Accepted:**
 
 - Automatic meeting planning: Microsoft Graph calendar change-notification
-  webhooks (`/users/{id}/events`, event=created) auto-register new meetings
-  with Vexa. `/vexa-plan` remains as the manual fallback. Requires an Azure
-  AD app registration, admin consent for `Calendars.Read`/`Calendars.Read.All`,
-  a publicly reachable HTTPS endpoint, and an ongoing renewal loop
-  (subscriptions expire after ~3 days — not a one-time setup cost).
+  webhooks (`/users/{id}/events`, `changeType: created,updated`) auto-register
+  new meetings with Vexa. `/vexa-plan` remains as the manual fallback.
+  **Implemented** — `src/vexa_poc/web/graph_calendar_webhook.py`
+  (`vexa-graph-webhook` entry point / `graph-webhook` launchd service):
+  validation handshake, `clientState`-checked notification handling, one
+  subscription per `GRAPH_WATCHED_CALENDARS` entry, and a renewal loop that
+  extends subscriptions well before Graph's ~3-day cap. `changeType:
+  "deleted"` (auto-cancelling on a calendar cancellation) is explicitly not
+  handled yet — see the open follow-up below. Setup walkthrough:
+  `docs/microsoft-graph-calendar-webhook-setup.md`.
 - Alternative/complementary planning path: Vexa's own ICS calendar sync
   (`/user/calendar`, a secret ICS address from Outlook's "Publish a
   calendar" feature) with the **global auto-join switch turned off**. This
@@ -89,9 +94,23 @@ path but several unconfirmed prerequisites. Slack is deferred indefinitely.
 
 **Open follow-ups:**
 
-- Set up the Microsoft Graph calendar-subscription app registration; decide
-  per-user opt-in vs. org-wide calendar watching; build the webhook handler
-  and renewal loop.
+- Entra ID app registration is **done** (admin consent granted,
+  `GRAPH_TENANT_ID`/`GRAPH_CLIENT_ID`/`GRAPH_CLIENT_SECRET` filled in), and
+  `vexa-graph-webhook` is built and running as a launchd service. **Blocked
+  on: a public endpoint.** Both `cloudflared` and `ngrok` were tried as local
+  dev tunnels and neither can connect from this org's network — `cloudflared`
+  timed out over its default QUIC/UDP protocol, and forcing TCP (`--protocol
+  http2`) got an active connection reset instead, which points at a
+  deliberate firewall policy against tunnel-as-a-service tools, not a config
+  problem; `ngrok`'s download site was also unreachable from this network to
+  even test as a fallback. Full detail and next options (IT allow-list
+  request, testing from an unfiltered network, or skipping tunnels for a
+  small always-on public host) in
+  `docs/microsoft-graph-calendar-webhook-setup.md`'s Step 6.
+- Build `changeType: "deleted"` handling (a second subscription per Graph's
+  combination rules) to auto-cancel a planned meeting when its calendar
+  event is cancelled — not in v1, see
+  `docs/microsoft-graph-calendar-webhook-setup.md`'s note on this.
 - Test the ICS-sync-with-auto-join-disabled path end to end (connect a
   Teams/Outlook calendar's secret ICS address, confirm imported meetings
   land as `idle`/`scheduled` without Vexa auto-joining, confirm this

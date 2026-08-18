@@ -22,6 +22,7 @@ dev = ["pytest>=7"]
 vexa-meeting-workflow = "vexa_poc.workflow.meeting_workflow:main"
 vexa-slack-app = "vexa_poc.slack.bot:main"
 vexa-webhook-server = "vexa_poc.web.webhook_server:main"
+vexa-graph-webhook = "vexa_poc.web.graph_calendar_webhook:main"
 vexa-planner-ui = "vexa_poc.web.planner_ui:main"
 vexa-send-bot = "vexa_poc.cli.send_bot:main"
 vexa-stop-bot = "vexa_poc.cli.stop_bot:main"
