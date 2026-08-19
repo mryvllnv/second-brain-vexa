@@ -9,6 +9,7 @@ src/vexa_poc.egg-info/requires.txt
 src/vexa_poc.egg-info/top_level.txt
 src/vexa_poc/cli/__init__.py
 src/vexa_poc/cli/get_recording.py
+src/vexa_poc/cli/get_transcript.py
 src/vexa_poc/cli/list_recordings.py
 src/vexa_poc/cli/plan_meeting.py
 src/vexa_poc/cli/send_bot.py
@@ -16,6 +17,7 @@ src/vexa_poc/cli/services.py
 src/vexa_poc/cli/stop_bot.py
 src/vexa_poc/cli/watch_recordings.py
 src/vexa_poc/core/__init__.py
+src/vexa_poc/core/cleanup.py
 src/vexa_poc/core/exceptions.py
 src/vexa_poc/core/models.py
 src/vexa_poc/core/settings.py
@@ -23,9 +25,21 @@ src/vexa_poc/core/watch_state.py
 src/vexa_poc/slack/__init__.py
 src/vexa_poc/slack/bot.py
 src/vexa_poc/slack/cards.py
+src/vexa_poc/slack/planner_commands.py
+src/vexa_poc/teams/__init__.py
+src/vexa_poc/teams/bot.py
+src/vexa_poc/teams/cards.py
+src/vexa_poc/teams/conversation_store.py
+src/vexa_poc/teams/graph_client.py
+src/vexa_poc/teams/hermes_pipeline.py
+src/vexa_poc/teams/message_cursor.py
+src/vexa_poc/teams/notifier.py
+src/vexa_poc/teams/planner_commands.py
+src/vexa_poc/teams/workflow.py
 src/vexa_poc/vexa/__init__.py
 src/vexa_poc/vexa/api_client.py
 src/vexa_poc/vexa/recordings.py
+src/vexa_poc/vexa/transcripts.py
 src/vexa_poc/web/__init__.py
 src/vexa_poc/web/planner_ui.py
 src/vexa_poc/web/webhook_server.py

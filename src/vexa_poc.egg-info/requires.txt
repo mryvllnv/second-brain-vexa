@@ -3,6 +3,7 @@ python-dotenv<2,>=1
 langgraph<0.3,>=0.2
 slack-bolt<2,>=1
 certifi>=2024
+msal<2,>=1.28
 
 [dev]
 pytest>=7

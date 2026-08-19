@@ -8,5 +8,6 @@ Requires-Dist: python-dotenv<2,>=1
 Requires-Dist: langgraph<0.3,>=0.2
 Requires-Dist: slack-bolt<2,>=1
 Requires-Dist: certifi>=2024
+Requires-Dist: msal<2,>=1.28
 Provides-Extra: dev
 Requires-Dist: pytest>=7; extra == "dev"

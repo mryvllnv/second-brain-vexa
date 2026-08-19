@@ -1,5 +1,6 @@
 [console_scripts]
 vexa-get-recording = vexa_poc.cli.get_recording:main
+vexa-get-transcript = vexa_poc.cli.get_transcript:main
 vexa-list-recordings = vexa_poc.cli.list_recordings:main
 vexa-meeting-workflow = vexa_poc.workflow.meeting_workflow:main
 vexa-plan-meeting = vexa_poc.cli.plan_meeting:main
@@ -8,5 +9,6 @@ vexa-send-bot = vexa_poc.cli.send_bot:main
 vexa-services = vexa_poc.cli.services:main
 vexa-slack-app = vexa_poc.slack.bot:main
 vexa-stop-bot = vexa_poc.cli.stop_bot:main
+vexa-teams-app = vexa_poc.teams.bot:main
 vexa-watch-recordings = vexa_poc.cli.watch_recordings:main
 vexa-webhook-server = vexa_poc.web.webhook_server:main
